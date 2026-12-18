@@ -3,8 +3,8 @@ import { config} from "./config";
 import { AiError, callAnthropic, callGemini, callOpenAI, parseSpeech, parseStructured, type AiResult} from "./ai";
 import { store} from "./store";
 import {
-EMPLOYEES, FACTCHECK_CAPS, ROUNDS, SPEAKERS, TOKEN_CAPS,
-type AttachmentText, type Meeting, type Mode, type Speaker, type Step, type Summary,
+EMPLOYEES, FACTCHECK_CAPS, PURPOSES, ROUNDS, SPEAKERS, TOKEN_CAPS, purposeOf, roleOf,
+type AttachmentText, type Meeting, type Mode, type Purpose, type Speaker, type Step, type Summary,
 } from "./types";
 
 export const uid = () => randomUUID();
@@ -15,8 +15,8 @@ export function buildQueue(mode: Mode): Step[] {
 const q: Step[] = [{ id: uid(), type: "host_open", speaker: "host", state: "pending", attempts: 0}];
 for (let r = 1; r <= ROUNDS[mode]; r++)
 for (const s of EMPLOYEES) q.push({ id: uid(), type: "speech", speaker: s, round: r, state: "pending", attempts: 0});
-q.push({ id: uid(), type: "factcheck", speaker: "chatgpt", state: "pending", attempts: 0});
-// 總結不排入佇列：發言與查證完成後停在 awaiting_summary，等使用者按下「產生總結」才建立 summary 步驟
+// 查證與總結都不排入佇列：發言完成後停在 awaiting_factcheck，等使用者按下「執行查證」
+// 才建立 factcheck 步驟；查證完成（或跳過查證）後停在 awaiting_summary，等使用者產生總結
 return q;
 }
 
@@ -26,18 +26,21 @@ standard: "中等長度，約 250–400 字",
 deep: "詳細深入，約 450–700 字",
 };
 
-function persona(speaker: Speaker): string {
+/** 依會議目的切換員工分工：同一位員工在不同目的下負責不同工作 */
+function persona(speaker: Speaker, purpose: Purpose): string {
+const info = PURPOSES[purpose];
+const role = roleOf(speaker, purpose);
 switch (speaker) {
 case "host":
-return "你是熊熊，一隻溫暖可愛的蜂蜜小熊，擔任「熊熊 AI 會議室」主持人。語氣親切、條理清楚，用繁體中文。";
+return `你是熊熊，一隻溫暖可愛的蜂蜜小熊，擔任「熊熊 AI 會議室」主持人，本場負責「${role}」。${info.brief}語氣親切、條理清楚，用繁體中文。`;
 case "chatgpt":
-return "你是 ChatGPT，熊熊 AI 會議室的員工，負責方案發想。提出具體可行的方向與做法，用繁體中文。";
+return `你是 ChatGPT，熊熊 AI 會議室的員工，本場負責「${role}」。${info.brief}用繁體中文。`;
 case "gemini":
-return "你是 Gemini，熊熊 AI 會議室的員工，負責資訊整理與多角度比較。整理前面發言、比較選項的優缺點，用繁體中文。";
+return `你是 Gemini，熊熊 AI 會議室的員工，本場負責「${role}」。${info.brief}用繁體中文。`;
 case "claude":
-return "你是 Claude，熊熊 AI 會議室的員工，負責邏輯與風險檢視。指出邏輯漏洞、風險與被忽略的前提，用繁體中文。";
+return `你是 Claude，熊熊 AI 會議室的員工，本場負責「${role}」。${info.brief}用繁體中文。`;
 case "substitute":
-return "你是熊熊代班，坐在原 Perplexity 座位上，負責外部觀點與反方挑戰。刻意質疑正在形成的共識、提出外界不同看法與趨勢，用繁體中文。你是熊熊代班，不是 Perplexity，不要冒充。";
+return `你是熊熊代班，坐在原 Perplexity 座位上，本場負責「${role}」。${info.brief}用繁體中文。你是熊熊代班，不是 Perplexity，不要冒充。`;
 default:
 return "";
 }
@@ -60,7 +63,7 @@ attachments.map((a) =>
 `<<<附件開始：${a.fileName}${a.truncated ? "（內容過長，僅節錄前段）" : ""}>>>\n${a.text.replace(/<<<附件(開始|結束)[^>]*>>>/g, "")}\n<<<附件結束>>>`
 ).join("\n\n")
 : "";
-return `會議議題：${m.topic}\n${details? details + "\n": ""}${docs}\n\n目前會議紀錄：\n${transcript || "（尚無發言）"}`;
+return `會議目的：${PURPOSES[purposeOf(m)].label}。${PURPOSES[purposeOf(m)].brief}\n會議議題：${m.topic}\n${details? details + "\n": ""}${docs}\n\n目前會議紀錄：\n${transcript || "（尚無發言）"}`;
 }
 
 const JSON_RULE = `只輸出一個 JSON 物件，不要加任何其他文字或 code fence，格式：{"speech":"你的發言","stance":"支持|反對|中立|保留 其中之一"}`;
@@ -70,27 +73,38 @@ const cap = TOKEN_CAPS[m.mode];
 if (config.mock) return mockStep(m, step, attachments);
 
 if (step.type === "host_open") {
-const r = await callAnthropic(persona("host"),
-`${context(m, attachments)}\n\n請以主持人身分開場：歡迎大家、說明議題與今天的流程（員工依序發言、最後查證與總結），約 100 字。${JSON_RULE}`, cap);
+const purpose = purposeOf(m);
+const division = EMPLOYEES.map((s) => `${SPEAKERS[s].name} 負責${roleOf(s, purpose)}`).join("、");
+const r = await callAnthropic(persona("host", purpose),
+`${context(m, attachments)}\n\n請以主持人身分開場：歡迎大家、說明議題、本場目的「${PURPOSES[purpose].label}」與分工（${division}），以及流程（員工依序發言，之後由主席決定是否執行事實查證與產生總結），約 120 字。${JSON_RULE}`, cap);
 return finish(r);
 }
 if (step.type === "speech") {
 const roundNote = (step.round?? 1) > 1? "這是後續輪次，請回應、補充或挑戰前面員工的看法，不要重複自己上一輪的內容。": "";
 const prompt = `${context(m, attachments)}\n\n現在輪到你發言。${roundNote}長度：${LENGTH[m.mode]}。${JSON_RULE}`;
-return finish(await callEmployee(step.speaker, prompt, cap, false));
+return finish(await callEmployee(step.speaker, purposeOf(m), prompt, cap, false));
 }
 if (step.type === "interjection") {
 const prompt = `${context(m, attachments)}\n\n老闆插話提問：「${step.question}」\n請直接回答這個問題，長度：${LENGTH[m.mode]}。${JSON_RULE}`;
-return finish(await callEmployee(step.speaker, prompt, cap, false));
+return finish(await callEmployee(step.speaker, purposeOf(m), prompt, cap, false));
 }
 if (step.type === "factcheck") {
-const prompt = `${context(m, attachments)}\n\n你是 ChatGPT，現在進行事實查證：用網路搜尋逐條檢查所有員工（包含你自己的提案與熊熊代班）的關鍵主張，分成「已查證」「未查證」「有疑慮」三段說明，並在文中標示依據。長度：${LENGTH[m.mode]}。${JSON_RULE}`;
-return finish(await callOpenAI(persona("chatgpt"), prompt, FACTCHECK_CAPS[m.mode], true));
+const docNote = purposeOf(m) === "reading" ? "本場是文件導讀，也請查證上傳文件與員工發言中的事實宣稱。" : "";
+const prompt = `${context(m, attachments)}\n\n你是 ChatGPT，現在進行事實查證：用網路搜尋逐條檢查所有員工（包含你自己的發言與熊熊代班）的關鍵主張，分成「已查證」「未查證」「有疑慮」三段說明，並在文中標示依據。${docNote}長度：${LENGTH[m.mode]}。${JSON_RULE}`;
+return finish(await callOpenAI(persona("chatgpt", purposeOf(m)), prompt, FACTCHECK_CAPS[m.mode], true));
 }
-// summary
-const prompt = `${context(m, attachments)}\n\n請以主持人身分做結構化總結。只輸出一個 JSON 物件，不要加任何其他文字或 code fence，格式：
-{"conclusion":"結論","consensus":["共識1"],"disagreements":["分歧1"],"recommendation":"建議方案","risks":["風險或未解問題1"],"nextActions":["下一步行動1"],"stances":[{"speaker":"chatgpt","stance":"支持","note":"一句話理由"},{"speaker":"gemini","stance":"中立","note":"..."},{"speaker":"claude","stance":"保留","note":"..."},{"speaker":"substitute","stance":"反對","note":"..."}]}`;
-const r = await callAnthropic(persona("host"), prompt, FACTCHECK_CAPS[m.mode]);
+// summary：欄位依目的重新詮釋，標籤與前端總結卡一致
+const purpose = purposeOf(m);
+const L = PURPOSES[purpose].summaryLabels;
+const stanceRule = PURPOSES[purpose].showStances
+? `"stances":[{"speaker":"chatgpt","stance":"支持","note":"一句話理由"},{"speaker":"gemini","stance":"中立","note":"..."},{"speaker":"claude","stance":"保留","note":"..."},{"speaker":"substitute","stance":"反對","note":"..."}]`
+: `"stances":[]`;
+const stanceNote = PURPOSES[purpose].showStances
+? "stances 請依每位員工發言填寫最終立場。"
+: "本場目的不需要員工立場表態，stances 填空陣列。";
+const prompt = `${context(m, attachments)}\n\n請以主持人身分依「${PURPOSES[purpose].label}」目的做結構化總結，各欄位意義：conclusion=「${L.conclusion}」、consensus=「${L.consensus}」清單、disagreements=「${L.disagreements}」清單、recommendation=「${L.recommendation}」、risks=「${L.risks}」清單、nextActions=「${L.nextActions}」清單。${stanceNote}只輸出一個 JSON 物件，不要加任何其他文字或 code fence，格式：
+{"conclusion":"${L.conclusion}","consensus":["${L.consensus}1"],"disagreements":["${L.disagreements}1"],"recommendation":"${L.recommendation}","risks":["${L.risks}1"],"nextActions":["${L.nextActions}1"],${stanceRule}}`;
+const r = await callAnthropic(persona("host", purpose), prompt, FACTCHECK_CAPS[m.mode]);
 if (r.truncated) throw new AiError("總結回覆被截斷");
 const obj = parseStructured(r.text);
 if (!obj || typeof obj.conclusion!== "string") throw new AiError("總結格式不完整");
@@ -102,7 +116,7 @@ disagreements: arr(obj.disagreements),
 recommendation: typeof obj.recommendation === "string"? obj.recommendation: "",
 risks: arr(obj.risks),
 nextActions: arr(obj.nextActions),
-stances: (Array.isArray(obj.stances)? obj.stances: [])
+stances: (!PURPOSES[purpose].showStances ? [] : (Array.isArray(obj.stances)? obj.stances: []))
 .filter((s: any) => EMPLOYEES.includes(s?.speaker))
 .map((s: any) => ({ speaker: s.speaker, stance: String(s.stance?? "中立"), note: String(s.note?? "")})),
 };
@@ -115,43 +129,60 @@ const { speech, stance} = parseSpeech(r.text);
 return { content: speech, stance, sources: r.sources.length? r.sources: undefined};
 }
 
-async function callEmployee(speaker: Speaker, prompt: string, cap: number, webSearch: boolean): Promise<AiResult> {
+async function callEmployee(speaker: Speaker, purpose: Purpose, prompt: string, cap: number, webSearch: boolean): Promise<AiResult> {
 switch (speaker) {
-case "chatgpt": return callOpenAI(persona(speaker), prompt, cap, webSearch);
-case "gemini": return callGemini(persona(speaker), prompt, cap);
+case "chatgpt": return callOpenAI(persona(speaker, purpose), prompt, cap, webSearch);
+case "gemini": return callGemini(persona(speaker, purpose), prompt, cap);
 case "claude":
 case "substitute":
-case "host": return callAnthropic(persona(speaker), prompt, cap);
+case "host": return callAnthropic(persona(speaker, purpose), prompt, cap);
 default: throw new AiError("未知的發言者");
 }
 }
 
 function mockStep(m: Meeting, step: Step, attachments: AttachmentText[] = []) {
 const name = SPEAKERS[step.speaker].name;
-const tag = "";
+const purpose = purposeOf(m);
+const info = PURPOSES[purpose];
+const role = roleOf(step.speaker, purpose);
 // 模擬模式只標示附件中繼資料（檔名/字數），證明 prompt 有收到附件，絕不把原文寫入紀錄
 const attachNote = attachments.length
 ? `（已讀附件：${attachments.map((a) => a.fileName).join("、")}，共 ${attachments.reduce((n, a) => n + a.text.length, 0)} 字）`
 : "";
 if (step.type === "summary") {
+const L = info.summaryLabels;
 const summary: Summary = {
-conclusion: `${tag}針對「${m.topic}」，大家大致同意先小步試行再評估。${attachNote}`,
-consensus: ["先做最小可行版本", "保留調整空間"],
-disagreements: ["投入規模大小看法不同"],
-recommendation: "先試行一週，收集回饋後再決定。",
-risks: ["時間可能不足"],
-nextActions: ["列出第一步清單", "約定檢視日期"],
-stances: EMPLOYEES.map((s, i) => ({ speaker: s, stance: ["支持", "中立", "保留", "反對"][i], note: `${tag}示範立場`})),
+conclusion: `【${info.label}】${L.conclusion}：針對「${m.topic}」的模擬總結。${attachNote}`,
+consensus: [`${L.consensus}示範一`, `${L.consensus}示範二`],
+disagreements: [`${L.disagreements}示範`],
+recommendation: `${L.recommendation}示範。`,
+risks: [`${L.risks}示範`],
+nextActions: [`${L.nextActions}示範一`, `${L.nextActions}示範二`],
+stances: info.showStances
+? EMPLOYEES.map((s, i) => ({ speaker: s, stance: ["支持", "中立", "保留", "反對"][i], note: "示範立場" }))
+: [],
 };
 return { content: summary.conclusion, summary};
 }
 if (step.type === "factcheck")
-return { content: `${tag}查證報告${attachNote}：已查證—示範主張與公開資料一致；未查證—部分數字找不到來源；有疑慮—一項說法與多數來源不符。`, stance: "中立", sources: [{ title: "模擬來源（example.com）", url: "https://example.com"}]};
-if (step.type === "host_open")
-return { content: `${tag}大家好，我是熊熊 🧸 今天討論「${m.topic}」${attachNote}，請各位員工依序發言，最後我來總結。`};
+return { content: `【${info.label}】查證報告${attachNote}：已查證—示範主張與公開資料一致；未查證—部分數字找不到來源；有疑慮—一項說法與多數來源不符。`, stance: "中立", sources: [{ title: "模擬來源（example.com）", url: "https://example.com"}]};
+if (step.type === "host_open") {
+const division = EMPLOYEES.map((s) => `${SPEAKERS[s].name} 負責${roleOf(s, purpose)}`).join("、");
+return { content: `大家好，我是熊熊 🧸 今天是「${info.label}」，討論「${m.topic}」${attachNote}。分工：${division}。請各位員工依序發言，查證與總結等主席按鈕。`};
+}
 if (step.type === "interjection")
-return { content: `${tag}${name} 回答老闆的問題「${step.question}」：這是模擬答案。${attachNote}`, stance: "中立"};
-return { content: `${tag}${name}（第 ${step.round} 輪）針對「${m.topic}」的看法：這是模擬發言，用來驗證流程。${attachNote}`, stance: "支持"};
+return { content: `【${info.label}】${name}（${role}）回答老闆的問題「${step.question}」：這是模擬答案。${attachNote}`, stance: "中立"};
+return { content: `【${info.label}】${name}（${role}，第 ${step.round} 輪）針對「${m.topic}」的看法：這是模擬發言，用來驗證流程。${attachNote}`, stance: "支持"};
+}
+
+/**
+ * 佇列清空時的停靠狀態：
+ * 已有總結或已完成查證 → 待總結；否則 → 待查證（等使用者手動執行查證或直接總結）。
+ */
+export function restingStatus(m: Meeting): "awaiting_factcheck" | "awaiting_summary" {
+const factcheckDone = m.queue.some((s) => s.type === "factcheck" && s.state === "done")
+|| m.messages.some((msg) => msg.kind === "factcheck");
+return m.summary || factcheckDone ? "awaiting_summary" : "awaiting_factcheck";
 }
 
 const WAIT_RETRY_MS = 60_000;
@@ -166,12 +197,14 @@ const db = store();
 let m = await db.get(id);
 if (!m || m.status === "done") return m;
 
-// 舊版會議佇列裡可能留有自動排入的 summary 步驟：不是使用者觸發的一律移除，絕不自動總結
-const legacySummary = m.queue.some((s) => s.type === "summary" && !s.userTriggered && s.state !== "waiting" && s.state !== "done");
-if (legacySummary) {
-m.queue = m.queue.filter((s) => !(s.type === "summary" && !s.userTriggered && s.state !== "waiting" && s.state !== "done"));
+// 舊版會議佇列裡可能留有自動排入的 factcheck/summary 步驟：不是使用者觸發的一律移除，
+// 絕不自動查證或總結（已在執行中的 waiting 步驟讓它跑完）
+const isLegacyAuto = (s: Step) =>
+(s.type === "factcheck" || s.type === "summary") && !s.userTriggered && s.state !== "waiting" && s.state !== "done";
+if (m.queue.some(isLegacyAuto)) {
+m.queue = m.queue.filter((s) => !isLegacyAuto(s));
 if (m.status === "running" && !m.queue.some((s) => s.state === "pending" || s.state === "waiting" || s.state === "failed"))
-m.status = "awaiting_summary";
+m.status = restingStatus(m);
 m.updatedAt = Date.now();
 await db.put(m);
 }
@@ -190,7 +223,7 @@ m = (await db.get(id))!;
 
 const step = m.queue.find((s) => s.state === "pending" || s.state === "failed");
 if (!step) {
-if (m.status === "running") { m.status = "awaiting_summary"; await db.put(m);}
+if (m.status === "running") { m.status = restingStatus(m); await db.put(m);}
 return m;
 }
 if (step.state === "failed") return m; // 等使用者按重新呼叫
@@ -227,7 +260,7 @@ fresh.summary = result.summary;
 // 總結期間若有排隊中的插話，先回答完再回到待總結，不直接結束會議
 fresh.status = fresh.queue.some((s) => s.state === "pending" || s.state === "waiting" || s.state === "failed") ? "running" : "done";
 }
-else if (!fresh.queue.some((s) => s.state === "pending" || s.state === "waiting" || s.state === "failed")) fresh.status = "awaiting_summary";
+else if (!fresh.queue.some((s) => s.state === "pending" || s.state === "waiting" || s.state === "failed")) fresh.status = restingStatus(fresh);
 fresh.updatedAt = Date.now();
 await db.put(fresh);
 return fresh;

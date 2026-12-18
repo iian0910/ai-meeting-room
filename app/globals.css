@@ -99,6 +99,8 @@ img { display: block; }
 .continue-bar button { display: flex; padding: 4px; color: var(--dim); }
 .mode-label { margin-top: 18px; }
 .modes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 6px; }
+.purposes { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; margin-top: 6px; }
+@media (min-width: 640px) { .purposes { grid-template-columns: repeat(4, 1fr); } }
 .mode-card {
   text-align: left; border-radius: 16px; border: 2px solid var(--border); background: var(--surface);
   padding: 12px; min-height: 36px; transition: border-color 0.15s;
@@ -246,6 +248,14 @@ img { display: block; }
   display: inline-flex; align-items: center; gap: 6px; border-radius: 999px;
   background: var(--surface-alt); color: var(--accent-strong);
   padding: 8px 12px; font-size: 14px; font-weight: 700; min-height: 36px;
+}
+.btn-factcheck {
+  display: inline-flex; align-items: center; gap: 6px; border-radius: 999px;
+  background: #ccfbf1; color: #134e4a;
+  padding: 8px 14px; font-size: 14px; font-weight: 800; box-shadow: var(--shadow-sm); min-height: 36px;
+}
+@media (prefers-color-scheme: dark) {
+  .btn-factcheck { background: rgba(19, 78, 74, 0.55); color: #99f6e4; }
 }
 .btn-summarize {
   display: inline-flex; align-items: center; gap: 6px; border-radius: 999px;
@@ -418,6 +428,12 @@ img { display: block; }
 .await-summary button {
   margin-top: 12px; border-radius: 999px; background: var(--accent); color: var(--on-accent);
   padding: 10px 20px; font-size: 15px; font-weight: 800; box-shadow: var(--shadow-sm); min-height: 40px;
+  display: inline-flex; align-items: center; gap: 6px;
+}
+.await-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+.await-summary button.secondary {
+  background: var(--surface); color: var(--accent-strong);
+  box-shadow: inset 0 0 0 1px var(--border);
 }
 
 /* ---------- 總結卡 ---------- */
@@ -575,6 +591,24 @@ img { display: block; }
 }
 .attachment-chip button:hover { background: var(--surface); color: #e11d48; }
 .attachment-privacy { flex-basis: 100%; font-size: 11px; color: var(--dim); line-height: 1.5; }
+/* 暫存待送 chip：虛線框與生效中附件區分 */
+.attachment-chip.staged {
+  background: var(--surface); color: var(--dim);
+  border: 1.5px dashed var(--accent);
+}
+.attachment-chip.staged .attachment-chip-name { color: var(--text); }
+/* 首頁詳細設定 PDF 上傳 */
+.detail-attach { grid-column: 1 / -1; }
+.home-attach-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.home-attach-btn {
+  display: inline-flex; align-items: center; gap: 6px; border-radius: 999px;
+  background: var(--surface-alt); color: var(--accent-strong);
+  padding: 8px 14px; font-size: 13px; font-weight: 700; min-height: 36px;
+}
+.home-attach-btn:disabled { opacity: 0.5; }
+.attachment-chips.home { padding: 8px 0 0; }
+.detail-attach .attachment-privacy { display: block; margin-top: 6px; }
+.detail-attach .input-error { display: block; margin-top: 4px; }
 .attach-btn {
   display: flex; align-items: center; justify-content: center; flex: none;
   width: 44px; height: 44px; border-radius: 16px;

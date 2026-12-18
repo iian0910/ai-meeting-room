@@ -2,12 +2,15 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  ArrowDown, ArrowLeft, ChevronDown, Download, FileText, Flag, Flame, Handshake, History, Lightbulb,
+  ArrowDown, ArrowLeft, BookOpen, ChevronDown, Compass, Download, FileText, Flag, Flame, Handshake, History, Lightbulb,
   ListChecks, Loader2, MessageCircleReply, MessagesSquare, MoreVertical, Paperclip, Pause,
   Play, Plus, RotateCcw, Scale, Send, ShieldCheck, Sparkles, Trash2,
   TriangleAlert, X, Zap,
 } from "lucide-react";
-import { EMPLOYEES, type Meeting, type Message, type Mode, type Speaker, type Summary } from "@/lib/types";
+import {
+  EMPLOYEES, PURPOSE_KEYS, PURPOSES, purposeOf, roleOf,
+  type Meeting, type Message, type Mode, type Purpose, type Speaker, type Summary,
+} from "@/lib/types";
 
 interface View {
   meeting: Meeting;
@@ -18,13 +21,13 @@ interface View {
   error: string | null;
   mock: boolean;
 }
-interface HistoryItem { id: string; topic: string; mode: Mode; status: string; messageCount: number; createdAt: number }
+interface HistoryItem { id: string; topic: string; mode: Mode; purpose?: Purpose; status: string; messageCount: number; createdAt: number }
 /** PDF 解析文字只存在分頁 state，重新整理即消失，不寫 localStorage */
 interface AttachmentState { id: string; fileName: string; pageCount: number; text: string; truncated: boolean }
 const PDF_MAX_BYTES = 10 * 1024 * 1024;
 const PDF_MAX_TEXT_CHARS = 60_000;
 const PDF_MAX_FILES = 3;
-interface ContinueFrom { id: string; topic: string }
+interface ContinueFrom { id: string; topic: string; purpose?: Purpose }
 
 const MODE_LABEL: Record<Mode, string> = { quick: "快速", standard: "標準", deep: "深入" };
 const MODE_DESC: Record<Mode, string> = {
@@ -32,7 +35,47 @@ const MODE_DESC: Record<Mode, string> = {
   standard: "兩輪討論，回應與挑戰",
   deep: "三輪辯論，詳細深入",
 };
-const STATUS_LABEL: Record<string, string> = { running: "進行中", awaiting_summary: "待總結", done: "已結束" };
+const STATUS_LABEL: Record<string, string> = {
+  running: "進行中", awaiting_factcheck: "待查證", awaiting_summary: "待總結", done: "已結束",
+};
+
+/** 瀏覽器端解析 PDF 成暫存附件（不送出、不上傳原檔）；usedChars 為已用字數額度 */
+async function parseStagedPdf(file: File, usedChars: number): Promise<AttachmentState> {
+  if (file.size > PDF_MAX_BYTES) throw new Error("PDF 最多 10MB，這份太大了，請壓縮或拆分後再試");
+  if (usedChars >= PDF_MAX_TEXT_CHARS) throw new Error("附件文字已達上限，請先移除一份附件再上傳");
+  const { parsePdfFile } = await import("./pdf-parse");
+  const parsed = await parsePdfFile(file, PDF_MAX_TEXT_CHARS - usedChars);
+  return {
+    id: crypto.randomUUID(), fileName: file.name, pageCount: parsed.pageCount,
+    text: parsed.text, truncated: parsed.truncated,
+  };
+}
+
+/** 暫存待送附件 chips（尚未送出，可移除、不計入上傳份數） */
+function StagedChips({ staged, uploading, onRemove }: {
+  staged: AttachmentState[]; uploading: boolean; onRemove: (id: string) => void;
+}) {
+  if (staged.length === 0 && !uploading) return null;
+  return (
+    <>
+      {staged.map((a) => (
+        <span className="attachment-chip staged" key={a.id}>
+          <FileText size={13} />
+          <span className="attachment-chip-name">{a.fileName}</span>
+          <span className="attachment-chip-meta">{a.pageCount} 頁{a.truncated ? " · 僅前段" : ""} · 待送出</span>
+          <button aria-label={`移除待送附件 ${a.fileName}`} onClick={() => onRemove(a.id)}>
+            <X size={13} />
+          </button>
+        </span>
+      ))}
+      {uploading && (
+        <span className="attachment-chip staged">
+          <Loader2 size={13} className="spin" />在瀏覽器解析 PDF 中…
+        </span>
+      )}
+    </>
+  );
+}
 
 const EMP: Record<Exclude<Speaker, "user">, { name: string; role: string; color: string; abbr?: string }> = {
   host: { name: "熊熊", role: "主持人 · 開場、控場、總結", color: "#d98a2b" },
@@ -167,6 +210,8 @@ export default function Page() {
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [continueFrom, setContinueFrom] = useState<ContinueFrom | null>(null);
+  // 首頁隨會議建立的附件文字：只留在分頁，交給會議室即時傳送
+  const [initialAttachments, setInitialAttachments] = useState<AttachmentState[]>([]);
 
   const loadHistory = useCallback(async () => {
     try { setHistory((await api("/api/meetings")).meetings); } catch (e) { setError(String((e as Error).message)); }
@@ -175,6 +220,7 @@ export default function Page() {
   const openMeeting = useCallback(async (id: string) => {
     const v = await api(`/api/meetings/${id}`);
     localStorage.setItem("xiong_open_meeting", id);
+    setInitialAttachments([]); // 附件文字不保存，重新開啟會議時已消失
     setView(v);
   }, []);
 
@@ -212,14 +258,18 @@ export default function Page() {
       {problems.length > 0 && <div className="banner">會議室尚未設定完成：{problems.join("；")}。請參考 README 部署教學。</div>}
       {view
         ? <Room
+            key={view.meeting.id}
             view={view} setView={setView} onClose={closeMeeting} history={history} reloadHistory={loadHistory}
-            onOpen={openMeeting}
+            onOpen={openMeeting} initialAttachments={initialAttachments}
             onContinue={(c) => { setContinueFrom(c); closeMeeting(); }}
           />
         : <Home
             history={history} error={error} onOpen={openMeeting} reload={loadHistory}
             continueFrom={continueFrom} setContinueFrom={setContinueFrom}
-            onCreated={(v) => { localStorage.setItem("xiong_open_meeting", v.meeting.id); setContinueFrom(null); setView(v); }}
+            onCreated={(v, atts) => {
+              localStorage.setItem("xiong_open_meeting", v.meeting.id);
+              setContinueFrom(null); setInitialAttachments(atts); setView(v);
+            }}
           />}
     </>
   );
@@ -248,6 +298,7 @@ function HistoryPanel({ history, currentId, onOpen, onContinue, reload }: {
                 <div className="history-meta">
                   <span>{fmtTime(h.createdAt)}</span>
                   <span>{MODE_LABEL[h.mode]}模式</span>
+                  <span className="chip">{PURPOSES[h.purpose ?? "decision"].label}</span>
                   <span className="chip accent">{STATUS_LABEL[h.status] ?? h.status}</span>
                   <span>{h.messageCount} 則發言</span>
                 </div>
@@ -262,7 +313,7 @@ function HistoryPanel({ history, currentId, onOpen, onContinue, reload }: {
                 ) : (
                   <div className="history-actions">
                     {h.status === "done" && (
-                      <button className="continue" onClick={() => onContinue({ id: h.id, topic: h.topic })}>
+                      <button className="continue" onClick={() => onContinue({ id: h.id, topic: h.topic, purpose: h.purpose ?? "decision" })}>
                         <MessageCircleReply size={13} />延續討論
                       </button>
                     )}
@@ -281,18 +332,37 @@ function HistoryPanel({ history, currentId, onOpen, onContinue, reload }: {
 
 function Home({ history, error, onOpen, onCreated, reload, continueFrom, setContinueFrom }: {
   history: HistoryItem[]; error: string;
-  onOpen: (id: string) => void; onCreated: (v: View) => void; reload: () => void;
+  onOpen: (id: string) => void; onCreated: (v: View, atts: AttachmentState[]) => void; reload: () => void;
   continueFrom: ContinueFrom | null; setContinueFrom: (c: ContinueFrom | null) => void;
 }) {
   const [topic, setTopic] = useState("");
   const [mode, setMode] = useState<Mode>("standard");
+  const [purpose, setPurpose] = useState<Purpose>("decision");
   const [showDetail, setShowDetail] = useState(false);
   const [detail, setDetail] = useState({ background: "", goal: "", constraints: "", desired: "" });
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
+  const [staged, setStaged] = useState<AttachmentState[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const [attachErr, setAttachErr] = useState("");
+  const homeFileRef = useRef<HTMLInputElement>(null);
+
+  async function stagePdf(file: File) {
+    setAttachErr("");
+    if (staged.length >= PDF_MAX_FILES) { setAttachErr(`每場會議最多 ${PDF_MAX_FILES} 份 PDF 附件`); return; }
+    setUploading(true);
+    try {
+      const used = staged.reduce((n, a) => n + a.text.length, 0);
+      const att = await parseStagedPdf(file, used);
+      setStaged((prev) => [...prev, att]);
+    } catch (e) { setAttachErr((e as Error).message); } finally { setUploading(false); }
+  }
 
   useEffect(() => {
-    if (continueFrom) setTopic(continueFrom.topic);
+    if (continueFrom) {
+      setTopic(continueFrom.topic);
+      if (continueFrom.purpose) setPurpose(continueFrom.purpose); // 延續舊會議沿用原目的
+    }
   }, [continueFrom]);
 
   async function create() {
@@ -300,14 +370,25 @@ function Home({ history, error, onOpen, onCreated, reload, continueFrom, setCont
     try {
       const { meeting } = await api("/api/meetings", {
         method: "POST",
-        body: JSON.stringify({ topic, mode, ...detail, continueFromId: continueFrom?.id }),
+        body: JSON.stringify({
+          topic, mode, purpose, ...detail, continueFromId: continueFrom?.id,
+          // 議題與附件一起建立：只送中繼資料，文字留在分頁即時傳送
+          attachments: staged.map((a) => ({
+            fileName: a.fileName, pageCount: a.pageCount,
+            charCount: a.text.length, truncated: a.truncated,
+          })),
+        }),
       });
-      onCreated(await api(`/api/meetings/${meeting.id}`));
+      onCreated(await api(`/api/meetings/${meeting.id}`), staged);
     } catch (e) { setErr((e as Error).message); } finally { setBusy(false); }
   }
 
   const modeIcons: Record<Mode, React.ReactNode> = {
     quick: <Zap size={20} />, standard: <MessagesSquare size={20} />, deep: <Flame size={20} />,
+  };
+  const purposeIcons: Record<Purpose, React.ReactNode> = {
+    reading: <BookOpen size={20} />, decision: <Compass size={20} />,
+    risk: <TriangleAlert size={20} />, brainstorm: <Lightbulb size={20} />,
   };
 
   return (
@@ -319,7 +400,7 @@ function Home({ history, error, onOpen, onCreated, reload, continueFrom, setCont
             <img src="/xiongxiong.png" alt="熊熊" />
             <div>
               <h1>今天要開什麼會？</h1>
-              <p>熊熊主持，ChatGPT、Gemini、Claude 與熊熊代班依序發言、互相挑戰、查證事實，最後整理成總結卡。不用註冊，開一場試試。</p>
+              <p>熊熊主持，ChatGPT、Gemini、Claude 與熊熊代班依序發言、互相挑戰；查證與總結由你按下按鈕才執行，最後整理成總結卡。不用註冊，開一場試試。</p>
             </div>
           </div>
 
@@ -345,8 +426,18 @@ function Home({ history, error, onOpen, onCreated, reload, continueFrom, setCont
                 </button>
               ))}
             </div>
+            <span className="form-label mode-label">會議目的</span>
+            <div className="purposes">
+              {PURPOSE_KEYS.map((k) => (
+                <button key={k} className={`mode-card${purpose === k ? " on" : ""}`} onClick={() => setPurpose(k)}>
+                  {purposeIcons[k]}
+                  <span className="mode-name">{PURPOSES[k].label}</span>
+                  <span className="mode-desc">{PURPOSES[k].desc}</span>
+                </button>
+              ))}
+            </div>
             <button className={`detail-toggle${showDetail ? " open" : ""}`} onClick={() => setShowDetail(!showDetail)}>
-              詳細設定<ChevronDown size={16} />
+              詳細設定{staged.length > 0 && !showDetail ? `（已附 ${staged.length} 份 PDF）` : ""}<ChevronDown size={16} />
             </button>
             {showDetail && (
               <div className="detail-grid">
@@ -362,9 +453,31 @@ function Home({ history, error, onOpen, onCreated, reload, continueFrom, setCont
                       maxLength={1000} onChange={(e) => setDetail({ ...detail, [key]: e.target.value })} />
                   </div>
                 ))}
+                <div className="detail-field detail-attach">
+                  <label>PDF 附件（全體員工都會讀）</label>
+                  <div className="home-attach-row">
+                    <button className="home-attach-btn" disabled={uploading || staged.length >= PDF_MAX_FILES}
+                      onClick={() => homeFileRef.current?.click()}>
+                      {uploading ? <Loader2 size={15} className="spin" /> : <Paperclip size={15} />}
+                      上傳 PDF（最多 {PDF_MAX_FILES} 份、每份 10MB、50 頁）
+                    </button>
+                    <input ref={homeFileRef} type="file" accept="application/pdf,.pdf" hidden
+                      onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) stagePdf(f); }} />
+                  </div>
+                  {(staged.length > 0 || uploading) && (
+                    <div className="attachment-chips home">
+                      <StagedChips staged={staged} uploading={uploading}
+                        onRemove={(id) => setStaged((prev) => prev.filter((x) => x.id !== id))} />
+                    </div>
+                  )}
+                  <span className="attachment-privacy">
+                    檔案只在你的瀏覽器解析，不上傳伺服器；解析文字僅供本場會議即時使用，不保存。按「開始開會」時與議題一起送出。
+                  </span>
+                  {attachErr && <span className="input-error">{attachErr}</span>}
+                </div>
               </div>
             )}
-            <button className="start-btn" disabled={busy || !topic.trim()} onClick={create}>
+            <button className="start-btn" disabled={busy || uploading || !topic.trim()} onClick={create}>
               {busy ? <Loader2 size={19} className="spin" /> : <Sparkles size={19} />}
               {busy ? "正在召集員工…" : "開始開會"}
             </button>
@@ -373,7 +486,7 @@ function Home({ history, error, onOpen, onCreated, reload, continueFrom, setCont
 
           <section className="roster">
             <h2>員工名單</h2>
-            <p className="roster-sub">ChatGPT、Gemini、Claude 已串接真實 API；熊熊代班坐在原 Perplexity 座位。</p>
+            <p className="roster-sub">ChatGPT、Gemini、Claude 已串接真實 API；熊熊代班坐在原 Perplexity 座位。職責會依會議目的切換，目前是「{PURPOSES[purpose].label}」分工。</p>
             <div className="roster-grid">
               {ROSTER.map((s) => (
                 <div className="emp-card" key={s}
@@ -383,7 +496,7 @@ function Home({ history, error, onOpen, onCreated, reload, continueFrom, setCont
                     <Badge speaker={s} />
                   </div>
                   <div className="emp-name">{EMP[s as Exclude<Speaker, "user">].name}</div>
-                  <div className="emp-role">{EMP[s as Exclude<Speaker, "user">].role}</div>
+                  <div className="emp-role">{roleOf(s, purpose)}</div>
                 </div>
               ))}
             </div>
@@ -399,7 +512,8 @@ function Home({ history, error, onOpen, onCreated, reload, continueFrom, setCont
   );
 }
 
-function SummaryCard({ summary }: { summary: Summary }) {
+function SummaryCard({ summary, purpose }: { summary: Summary; purpose: Purpose }) {
+  const L = PURPOSES[purpose].summaryLabels;
   return (
     <div className="summary-card">
       <div className="summary-head">
@@ -407,23 +521,23 @@ function SummaryCard({ summary }: { summary: Summary }) {
         <img src="/xiongxiong.png" alt="熊熊" />
         <div>
           <div className="summary-title">會議總結卡</div>
-          <div className="summary-sub">熊熊主持整理</div>
+          <div className="summary-sub">熊熊主持整理 · {PURPOSES[purpose].label}</div>
         </div>
       </div>
       <div className="summary-body">
         <section className="summary-section">
-          <h4><Flag size={16} />結論</h4>
+          <h4><Flag size={16} />{L.conclusion}</h4>
           <p className="summary-conclusion">{summary.conclusion}</p>
         </section>
         {summary.consensus.length > 0 && (
           <section className="summary-section">
-            <h4><Handshake size={16} />共識</h4>
+            <h4><Handshake size={16} />{L.consensus}</h4>
             <ul className="summary-list">{summary.consensus.map((x, i) => <li key={i}>{x}</li>)}</ul>
           </section>
         )}
         {summary.disagreements.length > 0 && (
           <section className="summary-section">
-            <h4><Scale size={16} />分歧</h4>
+            <h4><Scale size={16} />{L.disagreements}</h4>
             <div className="disagree-list">
               {summary.disagreements.map((x, i) => <div className="disagree-item" key={i}>{x}</div>)}
             </div>
@@ -431,19 +545,19 @@ function SummaryCard({ summary }: { summary: Summary }) {
         )}
         {summary.recommendation && (
           <section className="summary-section">
-            <h4><Lightbulb size={16} />建議方案</h4>
+            <h4><Lightbulb size={16} />{L.recommendation}</h4>
             <p className="summary-text">{summary.recommendation}</p>
           </section>
         )}
         {summary.risks.length > 0 && (
           <section className="summary-section">
-            <h4><TriangleAlert size={16} />風險與未解問題</h4>
+            <h4><TriangleAlert size={16} />{L.risks}</h4>
             <ul className="summary-list">{summary.risks.map((x, i) => <li key={i}>{x}</li>)}</ul>
           </section>
         )}
         {summary.nextActions.length > 0 && (
           <section className="summary-section">
-            <h4><ListChecks size={16} />下一步行動</h4>
+            <h4><ListChecks size={16} />{L.nextActions}</h4>
             <div className="todo-list">
               {summary.nextActions.map((x, i) => {
                 const owner = x.match(/^(.{1,12}?)[：:]\s*(.+)$/);
@@ -458,7 +572,7 @@ function SummaryCard({ summary }: { summary: Summary }) {
             </div>
           </section>
         )}
-        {summary.stances.length > 0 && (
+        {PURPOSES[purpose].showStances && summary.stances.length > 0 && (
           <section className="summary-section stances">
             <h4>員工最終立場</h4>
             <div className="stance-grid">
@@ -480,12 +594,14 @@ function SummaryCard({ summary }: { summary: Summary }) {
   );
 }
 
-function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContinue }: {
+function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContinue, initialAttachments }: {
   view: View; setView: (v: View) => void; onClose: () => void;
   history: HistoryItem[]; reloadHistory: () => void;
   onOpen: (id: string) => void; onContinue: (c: ContinueFrom) => void;
+  initialAttachments: AttachmentState[];
 }) {
   const m = view.meeting;
+  const purpose = purposeOf(m);
   const [draft, setDraft] = useState(() => localStorage.getItem(`xiong_draft_${m.id}`) ?? "");
   const [showMentions, setShowMentions] = useState(false);
   const [menu, setMenu] = useState(false);
@@ -494,27 +610,13 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
   const [copied, setCopied] = useState(false);
   const [reconnect, setReconnect] = useState(false);
   const [err, setErr] = useState("");
-  const [attachments, setAttachments] = useState<AttachmentState[]>([]);
+  // 已送出、生效中的附件（員工發言即時帶上）；首頁建立時附上的直接生效
+  const [attachments, setAttachments] = useState<AttachmentState[]>(initialAttachments);
+  // 暫存待送附件：選檔解析後先放這裡，按送出才與文字一併送出（聊天室式操作）
+  const [staged, setStaged] = useState<AttachmentState[]>([]);
   const [uploading, setUploading] = useState(false);
   const [attachNotice, setAttachNotice] = useState("");
   const fileInputRef = useRef<HTMLInputElement>(null);
-  // 選檔/解析期間停住推進，避免下一位員工在附件加入前先發言（沒讀到文件）
-  const pickingRef = useRef(false);
-  const pickingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const uploadingRef = useRef(false);
-  const stopPicking = () => {
-    pickingRef.current = false;
-    if (pickingTimerRef.current) { clearTimeout(pickingTimerRef.current); pickingTimerRef.current = null; }
-  };
-  // 取消選檔時恢復推進（React 型別未含 input 的 cancel 事件，用原生監聽）
-  useEffect(() => {
-    const el = fileInputRef.current;
-    if (!el) return;
-    const onCancel = () => stopPicking();
-    el.addEventListener("cancel", onCancel);
-    return () => el.removeEventListener("cancel", onCancel);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
   const attachmentsRef = useRef<AttachmentState[]>([]);
   attachmentsRef.current = attachments;
   const advancing = useRef(false);
@@ -550,7 +652,7 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
 
   const act = useCallback(async (action: string, extra: Record<string, unknown> = {}): Promise<any> => {
     // 員工發言/查證/總結即時帶上附件文字；伺服器只用於組 prompt，不保存
-    const withAttachments = ["advance", "retry", "summarize"].includes(action)
+    const withAttachments = ["advance", "retry", "summarize", "factcheck"].includes(action)
       ? { attachments: attachmentsRef.current.map((a) => ({ fileName: a.fileName, text: a.text, truncated: a.truncated })) }
       : {};
     const v = await api(`/api/meetings/${m.id}`, { method: "POST", body: JSON.stringify({ action, ...withAttachments, ...extra }) });
@@ -568,8 +670,8 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
       const hasPending = cm.queue.some((s) => s.state === "pending");
       const hasFailed = cm.queue.some((s) => s.state === "failed");
       try {
-        if (!cm.paused && cm.status !== "done" && hasPending && !cur.waitingSpeaker && !hasFailed
-          && !pickingRef.current && !uploadingRef.current) {
+        // 暫存附件期間會議照常推進；附件按送出後才生效
+        if (!cm.paused && cm.status !== "done" && hasPending && !cur.waitingSpeaker && !hasFailed) {
           advancing.current = true;
           try { await act("advance"); } finally { advancing.current = false; }
         } else {
@@ -600,50 +702,46 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
   useEffect(() => { localStorage.setItem(`xiong_draft_${m.id}`, draft); }, [draft, m.id]);
 
   async function interject() {
-    if (!draft.trim()) return;
+    if ((!draft.trim() && staged.length === 0) || uploading) return;
     setErr("");
+    const sending = staged;
     try {
-      await act("interject", { text: draft.trim() });
+      // 文字與暫存附件一併送出；失敗時輸入與附件都保留，不會消失
+      await act("interject", {
+        text: draft.trim(),
+        attachmentMeta: sending.map((a) => ({
+          fileName: a.fileName, pageCount: a.pageCount,
+          charCount: a.text.length, truncated: a.truncated,
+        })),
+      });
+      if (sending.length > 0) {
+        setAttachments((prev) => [...prev, ...sending]);
+        setStaged([]);
+        // 已有員工發言（或已待查證/待總結/結束）才送附件時講清楚：不回溯，後續才讀
+        const cm = viewRef.current.meeting;
+        const someoneSpoke = cm.messages.some((x) => x.kind === "employee" || x.kind === "factcheck");
+        if (someoneSpoke || cm.status !== "running") {
+          setAttachNotice("附件已送出：後續發言、追問、查證與總結會讀取這份文件；已經發言完的員工沒有讀到，想聽他們的看法可用 @ 追問。");
+        }
+      }
       setDraft(""); setShowMentions(false);
-      requestAnimationFrame(() => scrollToBottom("smooth")); // 自己送出插話，捲到底看回答
+      requestAnimationFrame(() => scrollToBottom("smooth")); // 自己送出，捲到底看回答
     } catch (e) { setErr((e as Error).message); }
   }
 
-  async function uploadPdf(file: File) {
+  /** 選檔只解析並暫存，不送出；按送出才與文字一併送（移除暫存不計份數） */
+  async function stagePdf(file: File) {
     setErr("");
-    if (attachments.length >= PDF_MAX_FILES) { setErr(`每場會議最多 ${PDF_MAX_FILES} 份 PDF 附件`); return; }
-    if (file.size > PDF_MAX_BYTES) { setErr("PDF 最多 10MB，這份太大了，請壓縮或拆分後再試"); return; }
-    const usedChars = attachments.reduce((n, a) => n + a.text.length, 0);
-    if (usedChars >= PDF_MAX_TEXT_CHARS) { setErr("附件文字已達上限，請先移除一份附件再上傳"); return; }
+    if ((m.uploadCount ?? 0) + staged.length >= PDF_MAX_FILES) {
+      setErr(`每場會議最多 ${PDF_MAX_FILES} 份 PDF 附件`); return;
+    }
     setUploading(true);
-    uploadingRef.current = true;
-    setAttachNotice("");
     try {
-      // 原始檔案只在瀏覽器解析，不上傳伺服器；解析套件懶載入，點上傳才下載
-      const { parsePdfFile } = await import("./pdf-parse");
-      const remaining = PDF_MAX_TEXT_CHARS - usedChars;
-      const parsed = await parsePdfFile(file, remaining);
-      // 只把中繼資料登記到伺服器（寫附件訊息、計上傳次數），不送檔案與原文
-      const data = await api(`/api/meetings/${m.id}/attachment`, {
-        method: "POST",
-        body: JSON.stringify({
-          fileName: file.name, pageCount: parsed.pageCount,
-          charCount: parsed.text.length, truncated: parsed.truncated,
-        }),
-      });
-      if (data.meeting) setView(data);
-      setAttachments((prev) => [...prev, {
-        id: crypto.randomUUID(), fileName: file.name, pageCount: parsed.pageCount,
-        text: parsed.text, truncated: parsed.truncated,
-      }]);
-      // 已有員工發言（或已待總結/結束）才加入附件時講清楚：不回溯，後續才讀
-      const cm = viewRef.current.meeting;
-      const someoneSpoke = cm.messages.some((x) => x.kind === "employee" || x.kind === "factcheck");
-      if (someoneSpoke || cm.status !== "running") {
-        setAttachNotice("附件已加入：後續發言、追問與總結會讀取這份文件；已經發言完的員工沒有讀到，想聽他們的看法可用 @ 追問。");
-      }
-      requestAnimationFrame(() => scrollToBottom("smooth"));
-    } catch (e) { setErr((e as Error).message); } finally { setUploading(false); uploadingRef.current = false; }
+      const used = attachments.reduce((n, a) => n + a.text.length, 0)
+        + staged.reduce((n, a) => n + a.text.length, 0);
+      const att = await parseStagedPdf(file, used);
+      setStaged((prev) => [...prev, att]);
+    } catch (e) { setErr((e as Error).message); } finally { setUploading(false); }
   }
 
   async function exportText(copy: boolean) {
@@ -678,18 +776,19 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
       return { text: "發言中", active: true };
     }
     if (nextStep?.speaker === s && m.status !== "done") return { text: "下一位", active: false };
-    if (s === "chatgpt" && m.queue.some((x) => x.type === "factcheck" && x.state === "pending"))
+    if (s === "chatgpt" && m.status === "awaiting_factcheck")
       return { text: "待查證", active: false };
     if (m.messages.some((x) => x.speaker === s)) return { text: "已發言", active: false };
     return { text: "等待中", active: false };
   };
 
   const progress = m.paused ? "已暫停" : STATUS_LABEL[m.status];
-  const subtitle = `${MODE_LABEL[m.mode]}模式 · ${progress} · ChatGPT、Gemini、Claude 已串接`;
+  const subtitle = `${PURPOSES[purpose].label} · ${MODE_LABEL[m.mode]}模式 · ${progress} · ChatGPT、Gemini、Claude 已串接`;
 
   const topicDetail = (
     <dl>
       <div><dt>議題</dt><dd>{m.topic}</dd></div>
+      <div><dt>會議目的</dt><dd>{PURPOSES[purpose].label}（{PURPOSES[purpose].desc}）</dd></div>
       {m.background && <div><dt>背景</dt><dd>{m.background}</dd></div>}
       {m.goal && <div><dt>目標</dt><dd>{m.goal}</dd></div>}
       {m.constraints && <div><dt>限制</dt><dd>{m.constraints}</dd></div>}
@@ -755,12 +854,12 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
         <div className="msg-content">
           <div className="msg-meta">
             <span className="msg-name">{emp.name}</span>
-            <span className="msg-role">{emp.role}</span>
+            <span className="msg-role">{roleOf(msg.speaker, purpose)}</span>
             {msg.speaker === "substitute" && <Badge speaker="substitute" />}
             {isFactcheck
               ? <span className="chip factcheck"><ShieldCheck size={12} />查證報告（網路查證）</span>
               : <span className="chip">{msg.kind === "host" ? "主持" : "發言"}</span>}
-            {msg.stance && <span className={`stance-chip ${stanceClass(msg.stance)}`}>{stanceLabel(msg.stance)}</span>}
+            {PURPOSES[purpose].showStances && msg.stance && <span className={`stance-chip ${stanceClass(msg.stance)}`}>{stanceLabel(msg.stance)}</span>}
             <span>{fmtTime(msg.createdAt)}</span>
           </div>
           <div className={`bubble${isFactcheck ? " factcheck" : ""}`}
@@ -795,6 +894,11 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
               {m.paused ? <Play size={16} /> : <Pause size={16} />}
               {m.paused ? "繼續會議" : "暫停會議"}
             </button>
+            {m.status === "awaiting_factcheck" && (
+              <button className="btn-factcheck" onClick={() => act("factcheck")}>
+                <ShieldCheck size={16} />執行查證
+              </button>
+            )}
             <button className="btn-summarize" onClick={() => act("summarize")}>
               <Sparkles size={16} />{m.summary ? "重新總結" : "產生總結"}
             </button>
@@ -809,6 +913,11 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
                 <button onClick={() => { act("pause", { paused: !m.paused }); setMenu(false); }}>
                   {m.paused ? <Play size={17} /> : <Pause size={17} />}{m.paused ? "繼續會議" : "暫停會議"}
                 </button>
+                {m.status === "awaiting_factcheck" && (
+                  <button className="accent" onClick={() => { act("factcheck"); setMenu(false); }}>
+                    <ShieldCheck size={17} />執行查證
+                  </button>
+                )}
                 <button className="accent" onClick={() => { act("summarize"); setMenu(false); }}>
                   <Sparkles size={17} />{m.summary ? "重新總結" : "產生總結"}
                 </button>
@@ -817,7 +926,7 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
                 </button>
                 <button onClick={() => exportText(false)}><Download size={17} />匯出紀錄</button>
                 <button onClick={() => exportText(true)}><ListChecks size={17} />{copied ? "已複製" : "複製紀錄"}</button>
-                <button className="accent" onClick={() => onContinue({ id: m.id, topic: m.topic })}>
+                <button className="accent" onClick={() => onContinue({ id: m.id, topic: m.topic, purpose })}>
                   <MessageCircleReply size={17} />延續討論
                 </button>
                 {confirmDelete ? (
@@ -870,7 +979,7 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
                 <button className="action-btn" onClick={() => exportText(true)}>
                   <ListChecks size={13} />{copied ? "已複製" : "複製紀錄"}
                 </button>
-                <button className="action-btn accent" onClick={() => onContinue({ id: m.id, topic: m.topic })}>
+                <button className="action-btn accent" onClick={() => onContinue({ id: m.id, topic: m.topic, purpose })}>
                   <MessageCircleReply size={13} />延續討論
                 </button>
                 {confirmDelete ? (
@@ -896,7 +1005,7 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
             onClick={() => menu && setMenu(false)}>
             <div className="messages-inner">
               {m.messages.map(renderMessage)}
-              {m.summary && <SummaryCard summary={m.summary} />}
+              {m.summary && <SummaryCard summary={m.summary} purpose={purpose} />}
 
               {summarizing ? (
                 <div className="typing">
@@ -925,13 +1034,30 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
                 </div>
               )}
 
+              {m.status === "awaiting_factcheck" && (
+                <div className="await-summary">
+                  <div className="await-title">員工都發言完畢了</div>
+                  <div className="await-desc">
+                    要先讓 ChatGPT 執行事實查證嗎？也可以跳過查證，直接產生總結。
+                  </div>
+                  <div className="await-actions">
+                    <button onClick={() => act("factcheck")}>
+                      <ShieldCheck size={16} />執行查證
+                    </button>
+                    <button className="secondary" onClick={() => act("summarize")}>直接產生總結</button>
+                  </div>
+                </div>
+              )}
+
               {m.status === "awaiting_summary" && (
                 <div className="await-summary">
                   <div className="await-title">員工都發言完畢了</div>
                   <div className="await-desc">
                     {m.summary
                       ? "有新的發言，你可以讓熊熊重新整理總結卡。"
-                      : "查證報告也完成了，按下按鈕讓熊熊整理成總結卡。"}
+                      : m.messages.some((x) => x.kind === "factcheck")
+                        ? "查證報告也完成了，按下按鈕讓熊熊整理成總結卡。"
+                        : "按下按鈕讓熊熊整理成總結卡。"}
                   </div>
                   <button onClick={() => act("summarize")}>{m.summary ? "重新總結" : "產生總結"}</button>
                 </div>
@@ -984,26 +1110,24 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
                 <span className="mention-note">（@Perplexity 也會找熊熊代班）</span>
               </div>
               {err && <div className="input-error">{err}</div>}
-              {(attachments.length > 0 || uploading) && (
+              {(attachments.length > 0 || staged.length > 0 || uploading) && (
                 <div className="attachment-chips">
                   {attachments.map((a) => (
                     <span className="attachment-chip" key={a.id}>
                       <FileText size={13} />
                       <span className="attachment-chip-name">{a.fileName}</span>
-                      <span className="attachment-chip-meta">{a.pageCount} 頁{a.truncated ? " · 僅前段" : ""}</span>
+                      <span className="attachment-chip-meta">{a.pageCount} 頁{a.truncated ? " · 僅前段" : ""} · 生效中</span>
                       <button aria-label={`移除附件 ${a.fileName}`}
                         onClick={() => setAttachments((prev) => prev.filter((x) => x.id !== a.id))}>
                         <X size={13} />
                       </button>
                     </span>
                   ))}
-                  {uploading && (
-                    <span className="attachment-chip">
-                      <Loader2 size={13} className="spin" />在瀏覽器解析 PDF 中…
-                    </span>
-                  )}
+                  <StagedChips staged={staged} uploading={uploading}
+                    onRemove={(id) => setStaged((prev) => prev.filter((x) => x.id !== id))} />
                   <span className="attachment-privacy">
                     檔案只在你的瀏覽器解析，不上傳伺服器；解析文字僅供本場會議即時使用，不保存
+                    {staged.length > 0 ? "。待送出的附件會在你按下送出時與文字一併送出" : ""}
                   </span>
                   {attachNotice && <span className="attachment-privacy">{attachNotice}</span>}
                 </div>
@@ -1011,24 +1135,19 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
               <div className="input-row">
                 <button className={`at-btn${showMentions ? " on" : ""}`}
                   onClick={() => setShowMentions(!showMentions)} aria-label="指定員工回答">@</button>
-                <button className="attach-btn" disabled={uploading || attachments.length >= PDF_MAX_FILES}
-                  onClick={() => {
-                    pickingRef.current = true;
-                    // 保險：瀏覽器若沒送 cancel 事件，5 分鐘後自動恢復推進，不讓會議卡死
-                    if (pickingTimerRef.current) clearTimeout(pickingTimerRef.current);
-                    pickingTimerRef.current = setTimeout(() => { pickingRef.current = false; }, 5 * 60_000);
-                    fileInputRef.current?.click();
-                  }}
-                  aria-label="上傳 PDF 附件" title="上傳 PDF（最多 10MB、50 頁；檔案只在你的瀏覽器解析，不上傳伺服器）">
+                <button className="attach-btn"
+                  disabled={uploading || (m.uploadCount ?? 0) + staged.length >= PDF_MAX_FILES}
+                  onClick={() => fileInputRef.current?.click()}
+                  aria-label="上傳 PDF 附件" title="上傳 PDF（最多 10MB、50 頁；檔案只在你的瀏覽器解析，不上傳伺服器；按送出時與文字一併送出）">
                   {uploading ? <Loader2 size={18} className="spin" /> : <Paperclip size={18} />}
                 </button>
                 <input ref={fileInputRef} type="file" accept="application/pdf,.pdf" hidden
-                  onChange={(e) => { stopPicking(); const f = e.target.files?.[0]; e.target.value = ""; if (f) uploadPdf(f); }} />
+                  onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) stagePdf(f); }} />
                 <textarea rows={2} value={draft} maxLength={500}
                   placeholder={m.status === "done" ? "繼續追問…" : "隨時插話追問…"}
                   onChange={(e) => setDraft(e.target.value)}
                   onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); interject(); } }} />
-                <button className="send-btn" disabled={!draft.trim()} onClick={interject}>
+                <button className="send-btn" disabled={uploading || (!draft.trim() && staged.length === 0)} onClick={interject}>
                   <Send size={17} />插話
                 </button>
               </div>
@@ -1047,16 +1166,17 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
                     {EMP[s as Exclude<Speaker, "user">].name}
                     <Badge speaker={s} />
                   </div>
-                  <div className="side-role">{EMP[s as Exclude<Speaker, "user">].role}</div>
+                  <div className="side-role">{roleOf(s, purpose)}</div>
                 </div>
                 <span className="side-state">{stateOf(s).text}</span>
               </div>
             ))}
           </div>
           <div className="side-note">
-            ChatGPT、Gemini、Claude 是真實串接的 API；熊熊代班坐在原 Perplexity 座位，由熊熊親自發言挑戰共識，不是 Perplexity 本人。查證報告由 ChatGPT 開啟網路搜尋完成。
+            ChatGPT、Gemini、Claude 是真實串接的 API；熊熊代班坐在原 Perplexity 座位，由熊熊親自發言挑戰共識，不是 Perplexity 本人。員工職責依本場目的「{PURPOSES[purpose].label}」分工。事實查證與總結都由主席按下按鈕才執行，查證報告由 ChatGPT 開啟網路搜尋完成。
           </div>
           <div className="side-meta">
+            <div><b>目的</b>　{PURPOSES[purpose].label}</div>
             <div><b>模式</b>　{MODE_LABEL[m.mode]}模式</div>
             <div><b>狀態</b>　{progress}</div>
             <div><b>開始時間</b>　{fmtTime(m.createdAt)}</div>

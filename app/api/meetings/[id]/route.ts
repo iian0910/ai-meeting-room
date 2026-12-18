@@ -1,10 +1,10 @@
 import { NextResponse } from "next/server";
 import { config } from "@/lib/config";
 import { bad, setupError, visitorId } from "@/lib/http";
-import { sanitizeAttachmentTexts } from "@/lib/attachment";
+import { attachmentMessageContent, sanitizeAttachmentTexts, validateAttachmentMeta } from "@/lib/attachment";
 import { advanceMeeting, uid, waitingInfo } from "@/lib/meeting";
 import { store } from "@/lib/store";
-import { SPEAKERS, type Meeting, type Speaker } from "@/lib/types";
+import { PURPOSES, SPEAKERS, purposeOf, type Meeting, type Speaker } from "@/lib/types";
 import { publicMeeting } from "../route";
 
 export const dynamic = "force-dynamic";
@@ -60,12 +60,25 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
       return NextResponse.json(view(advanced ?? m));
     }
     case "interject": {
-      const text = String(body.text ?? "").trim();
+      // 暫存附件與文字一併送出：附件只登記中繼資料，原文不進伺服器
+      const remainingUploads = config.pdfMaxUploadsPerMeeting - (m.uploadCount ?? 0);
+      const attach = validateAttachmentMeta(body.attachmentMeta, Math.max(remainingUploads, 0));
+      if ("error" in attach) return bad(attach.error, remainingUploads <= 0 || (Array.isArray(body.attachmentMeta) && body.attachmentMeta.length > remainingUploads) ? 429 : 400);
+      const rawText = String(body.text ?? "").trim();
+      // 只送附件沒打字也可以：用預設文字，讓員工知道要看附件
+      const text = rawText || (attach.meta.length ? "請參考附件內容" : "");
       if (!text) return bad("請輸入想說的話");
       if (text.length > config.maxInterjectionChars) return bad(`插話最多 ${config.maxInterjectionChars} 字`);
       if (m.interjectionCount >= config.perMeetingInterjections)
         return bad(`這場會議的插話次數已達上限（${config.perMeetingInterjections} 次）`, 429);
       const speaker = MENTION.find(([re]) => re.test(text))?.[1] ?? "host";
+      for (const a of attach.meta) {
+        m.messages.push({
+          id: uid(), speaker: "user", kind: "attachment",
+          content: attachmentMessageContent(a), attachment: a, createdAt: Date.now(),
+        });
+      }
+      m.uploadCount = (m.uploadCount ?? 0) + attach.meta.length;
       m.messages.push({ id: uid(), speaker: "user", kind: "user", content: text, createdAt: Date.now() });
       m.interjectionCount += 1;
       const step = { id: uid(), type: "interjection" as const, speaker, question: text, state: "pending" as const, attempts: 0 };
@@ -76,7 +89,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
         if (firstPending >= 0) m.queue.splice(firstPending, 0, step);
         else m.queue.push(step);
       }
-      if (m.status === "awaiting_summary" || m.status === "done") m.status = "running"; // 已總結後也可追問，回答完回到待總結
+      if (m.status !== "running") m.status = "running"; // 待查證/待總結/已總結都可追問，回答完回到原待辦狀態
       m.updatedAt = Date.now();
       await db.put(m);
       return NextResponse.json(view(m));
@@ -87,10 +100,34 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
       await db.put(m);
       return NextResponse.json(view(m));
     }
+    case "factcheck": {
+      // 事實查證只能由使用者觸發，且要等所有輪次發言完成
+      const speechesLeft = m.queue.some(
+        (s) => (s.type === "speech" || s.type === "host_open") && s.state !== "done",
+      );
+      if (speechesLeft) return bad("員工發言完成後才能執行查證");
+      const factcheckActive = m.queue.some(
+        (s) => s.type === "factcheck" && (s.state === "pending" || s.state === "waiting"),
+      );
+      if (factcheckActive) {
+        // 舊會議自動排入的查證步驟：使用者按下執行後才視為主動觸發
+        for (const s of m.queue) if (s.type === "factcheck" && s.state === "pending") s.userTriggered = true;
+      } else {
+        // 重新查證時移除舊報告，避免重複
+        m.messages = m.messages.filter((msg) => msg.kind !== "factcheck");
+        m.queue = m.queue.filter((s) => !(s.type === "factcheck" && s.state === "done"));
+        m.queue.push({ id: uid(), type: "factcheck", speaker: "chatgpt", state: "pending", attempts: 0, userTriggered: true });
+      }
+      m.paused = false;
+      m.status = "running";
+      m.updatedAt = Date.now();
+      await db.put(m);
+      return NextResponse.json(view(m));
+    }
     case "summarize": {
       // 總結只能由使用者觸發（待總結時產生、中途直接總結、已總結後重新總結都走這裡）
       const summaryRunning = m.queue.some((s) => s.type === "summary" && s.state === "waiting");
-      // 跳過尚未發言的員工步驟，但保留排隊中的插話（先回答再總結）
+      // 跳過尚未發言的員工與未執行的查證步驟，但保留排隊中的插話（先回答再總結）
       m.queue = m.queue.filter(
         (s) => s.state === "done" || s.state === "waiting" || (s.type === "interjection" && s.state === "pending"),
       );
@@ -109,7 +146,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
       target.state = "pending";
       target.requestId = undefined;
       target.error = undefined;
-      if (target.type === "summary") target.userTriggered = true; // 使用者按重新呼叫，視為主動觸發
+      if (target.type === "summary" || target.type === "factcheck") target.userTriggered = true; // 使用者按重新呼叫，視為主動觸發
       m.paused = false;
       m.updatedAt = Date.now();
       await db.put(m);
@@ -117,7 +154,9 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
       return NextResponse.json(view(advanced ?? m));
     }
     case "export": {
-      const lines = [`# 熊熊 AI 會議室：${m.topic}`, ""];
+      const purpose = purposeOf(m);
+      const info = PURPOSES[purpose];
+      const lines = [`# 熊熊 AI 會議室：${m.topic}`, "", `會議目的：${info.label}`, ""];
       for (const msg of m.messages) {
         lines.push(`## ${SPEAKERS[msg.speaker].name}${msg.stance ? `（${msg.stance}）` : ""}`, msg.content, "");
         for (const s of msg.sources ?? []) lines.push(`- 來源：${s.title} ${s.url}`);
@@ -125,9 +164,14 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
       }
       if (m.summary) {
         const s = m.summary;
-        lines.push("## 總結", `結論：${s.conclusion}`, `共識：${s.consensus.join("；")}`,
-          `分歧：${s.disagreements.join("；")}`, `建議方案：${s.recommendation}`,
-          `風險與未解問題：${s.risks.join("；")}`, `下一步行動：${s.nextActions.join("；")}`);
+        const L = info.summaryLabels;
+        lines.push("## 總結", `${L.conclusion}：${s.conclusion}`, `${L.consensus}：${s.consensus.join("；")}`,
+          `${L.disagreements}：${s.disagreements.join("；")}`, `${L.recommendation}：${s.recommendation}`,
+          `${L.risks}：${s.risks.join("；")}`, `${L.nextActions}：${s.nextActions.join("；")}`);
+        if (info.showStances && s.stances.length > 0) {
+          lines.push("", "員工最終立場：");
+          for (const st of s.stances) lines.push(`- ${SPEAKERS[st.speaker].name}：${st.stance}（${st.note}）`);
+        }
       }
       return NextResponse.json({ text: lines.join("\n") });
     }
