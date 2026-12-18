@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { config } from "@/lib/config";
 import { bad, setupError, visitorId } from "@/lib/http";
+import { sanitizeAttachmentTexts } from "@/lib/attachment";
 import { advanceMeeting, uid, waitingInfo } from "@/lib/meeting";
 import { store } from "@/lib/store";
 import { SPEAKERS, type Meeting, type Speaker } from "@/lib/types";
@@ -47,20 +48,21 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
   const { id } = await params;
   const body = await req.json().catch(() => ({}));
   const action = String(body.action ?? "");
+  // PDF 附件文字由瀏覽器即時帶上，只用於組 prompt，絕不寫入資料庫/log
+  const attachments = sanitizeAttachmentTexts(body.attachments);
   const db = store();
   let m = await own(id);
   if (!m) return bad("找不到這場會議", 404);
 
   switch (action) {
     case "advance": {
-      const advanced = await advanceMeeting(id);
+      const advanced = await advanceMeeting(id, attachments);
       return NextResponse.json(view(advanced ?? m));
     }
     case "interject": {
       const text = String(body.text ?? "").trim();
       if (!text) return bad("請輸入想說的話");
       if (text.length > config.maxInterjectionChars) return bad(`插話最多 ${config.maxInterjectionChars} 字`);
-      if (m.status === "done") return bad("會議已經結束，可以延續討論開新的一場");
       if (m.interjectionCount >= config.perMeetingInterjections)
         return bad(`這場會議的插話次數已達上限（${config.perMeetingInterjections} 次）`, 429);
       const speaker = MENTION.find(([re]) => re.test(text))?.[1] ?? "host";
@@ -74,7 +76,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
         if (firstPending >= 0) m.queue.splice(firstPending, 0, step);
         else m.queue.push(step);
       }
-      if (m.status === "awaiting_summary") m.status = "running";
+      if (m.status === "awaiting_summary" || m.status === "done") m.status = "running"; // 已總結後也可追問，回答完回到待總結
       m.updatedAt = Date.now();
       await db.put(m);
       return NextResponse.json(view(m));
@@ -111,7 +113,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
       m.paused = false;
       m.updatedAt = Date.now();
       await db.put(m);
-      const advanced = await advanceMeeting(id);
+      const advanced = await advanceMeeting(id, attachments);
       return NextResponse.json(view(advanced ?? m));
     }
     case "export": {

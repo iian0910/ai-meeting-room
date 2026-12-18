@@ -22,11 +22,23 @@ export interface Step {
 export interface Message {
   id: string;
   speaker: Speaker;
-  kind: "host" | "employee" | "factcheck" | "summary" | "user";
+  kind: "host" | "employee" | "factcheck" | "summary" | "user" | "attachment";
   content: string;
   stance?: string;
   sources?: { title: string; url: string }[];
+  /** PDF 附件訊息只存中繼資料，絕不存文件原文 */
+  attachment?: { fileName: string; pageCount: number; charCount: number; truncated: boolean };
   createdAt: number;
+}
+
+/**
+ * PDF 解析文字：只存在使用者瀏覽器分頁，發言/查證/總結請求即時帶上，
+ * 伺服器僅用於組 prompt，絕不寫入資料庫或 log。
+ */
+export interface AttachmentText {
+  fileName: string;
+  text: string;
+  truncated?: boolean;
 }
 
 export interface Summary {
@@ -56,6 +68,8 @@ export interface Meeting {
   messages: Message[];
   summary?: Summary;
   interjectionCount: number;
+  /** PDF 上傳次數（限流用；不含任何文件內容） */
+  uploadCount?: number;
   createdAt: number;
   updatedAt: number;
 }

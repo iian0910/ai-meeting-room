@@ -549,3 +549,35 @@ img { display: block; }
 }
 .spin { animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
+
+/* ---------- PDF 附件 ---------- */
+.bubble.attachment-card {
+  display: flex; align-items: flex-start; gap: 10px; text-align: left;
+  background: var(--surface); color: var(--text);
+  border: 1px solid var(--border); border-radius: 24px; border-top-right-radius: 6px;
+}
+.bubble.attachment-card > svg { color: var(--accent-strong); flex: none; margin-top: 2px; }
+.attachment-info { min-width: 0; }
+.attachment-name { font-size: 15px; font-weight: 700; word-break: break-all; }
+.attachment-meta { margin-top: 2px; font-size: 12px; color: var(--dim); }
+.attachment-note { margin-top: 2px; font-size: 12px; color: var(--accent-strong); font-weight: 600; }
+.attachment-chips { display: flex; flex-wrap: wrap; gap: 6px; padding-bottom: 8px; }
+.attachment-chip {
+  display: inline-flex; align-items: center; gap: 5px; max-width: 100%;
+  border-radius: 999px; background: var(--surface-alt); color: var(--accent-strong);
+  padding: 5px 6px 5px 10px; font-size: 12px; font-weight: 700;
+}
+.attachment-chip-name { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attachment-chip-meta { color: var(--dim); font-weight: 500; white-space: nowrap; }
+.attachment-chip button {
+  display: flex; align-items: center; justify-content: center; flex: none;
+  width: 20px; height: 20px; min-height: 20px; border-radius: 999px; color: var(--dim);
+}
+.attachment-chip button:hover { background: var(--surface); color: #e11d48; }
+.attachment-privacy { flex-basis: 100%; font-size: 11px; color: var(--dim); line-height: 1.5; }
+.attach-btn {
+  display: flex; align-items: center; justify-content: center; flex: none;
+  width: 44px; height: 44px; border-radius: 16px;
+  background: var(--surface-alt); color: var(--accent-strong);
+}
+.attach-btn:disabled { opacity: 0.5; }

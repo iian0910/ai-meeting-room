@@ -2,8 +2,8 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  ArrowDown, ArrowLeft, ChevronDown, Download, Flag, Flame, Handshake, History, Lightbulb,
-  ListChecks, Loader2, MessageCircleReply, MessagesSquare, MoreVertical, Pause,
+  ArrowDown, ArrowLeft, ChevronDown, Download, FileText, Flag, Flame, Handshake, History, Lightbulb,
+  ListChecks, Loader2, MessageCircleReply, MessagesSquare, MoreVertical, Paperclip, Pause,
   Play, Plus, RotateCcw, Scale, Send, ShieldCheck, Sparkles, Trash2,
   TriangleAlert, X, Zap,
 } from "lucide-react";
@@ -19,6 +19,11 @@ interface View {
   mock: boolean;
 }
 interface HistoryItem { id: string; topic: string; mode: Mode; status: string; messageCount: number; createdAt: number }
+/** PDF 解析文字只存在分頁 state，重新整理即消失，不寫 localStorage */
+interface AttachmentState { id: string; fileName: string; pageCount: number; text: string; truncated: boolean }
+const PDF_MAX_BYTES = 10 * 1024 * 1024;
+const PDF_MAX_TEXT_CHARS = 60_000;
+const PDF_MAX_FILES = 3;
 interface ContinueFrom { id: string; topic: string }
 
 const MODE_LABEL: Record<Mode, string> = { quick: "快速", standard: "標準", deep: "深入" };
@@ -489,6 +494,11 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
   const [copied, setCopied] = useState(false);
   const [reconnect, setReconnect] = useState(false);
   const [err, setErr] = useState("");
+  const [attachments, setAttachments] = useState<AttachmentState[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const attachmentsRef = useRef<AttachmentState[]>([]);
+  attachmentsRef.current = attachments;
   const advancing = useRef(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   // 是否貼在底部：只有貼底時新訊息才自動捲到底，使用者往上捲後不打擾
@@ -521,7 +531,11 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
   viewRef.current = view;
 
   const act = useCallback(async (action: string, extra: Record<string, unknown> = {}): Promise<any> => {
-    const v = await api(`/api/meetings/${m.id}`, { method: "POST", body: JSON.stringify({ action, ...extra }) });
+    // 員工發言/查證/總結即時帶上附件文字；伺服器只用於組 prompt，不保存
+    const withAttachments = ["advance", "retry", "summarize"].includes(action)
+      ? { attachments: attachmentsRef.current.map((a) => ({ fileName: a.fileName, text: a.text, truncated: a.truncated })) }
+      : {};
+    const v = await api(`/api/meetings/${m.id}`, { method: "POST", body: JSON.stringify({ action, ...withAttachments, ...extra }) });
     if (v.meeting) setView(v);
     return v;
   }, [m.id, setView]);
@@ -574,6 +588,35 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
       setDraft(""); setShowMentions(false);
       requestAnimationFrame(() => scrollToBottom("smooth")); // 自己送出插話，捲到底看回答
     } catch (e) { setErr((e as Error).message); }
+  }
+
+  async function uploadPdf(file: File) {
+    setErr("");
+    if (attachments.length >= PDF_MAX_FILES) { setErr(`每場會議最多 ${PDF_MAX_FILES} 份 PDF 附件`); return; }
+    if (file.size > PDF_MAX_BYTES) { setErr("PDF 最多 10MB，這份太大了，請壓縮或拆分後再試"); return; }
+    const usedChars = attachments.reduce((n, a) => n + a.text.length, 0);
+    if (usedChars >= PDF_MAX_TEXT_CHARS) { setErr("附件文字已達上限，請先移除一份附件再上傳"); return; }
+    setUploading(true);
+    try {
+      // 原始檔案只在瀏覽器解析，不上傳伺服器；解析套件懶載入，點上傳才下載
+      const { parsePdfFile } = await import("./pdf-parse");
+      const remaining = PDF_MAX_TEXT_CHARS - usedChars;
+      const parsed = await parsePdfFile(file, remaining);
+      // 只把中繼資料登記到伺服器（寫附件訊息、計上傳次數），不送檔案與原文
+      const data = await api(`/api/meetings/${m.id}/attachment`, {
+        method: "POST",
+        body: JSON.stringify({
+          fileName: file.name, pageCount: parsed.pageCount,
+          charCount: parsed.text.length, truncated: parsed.truncated,
+        }),
+      });
+      if (data.meeting) setView(data);
+      setAttachments((prev) => [...prev, {
+        id: crypto.randomUUID(), fileName: file.name, pageCount: parsed.pageCount,
+        text: parsed.text, truncated: parsed.truncated,
+      }]);
+      requestAnimationFrame(() => scrollToBottom("smooth"));
+    } catch (e) { setErr((e as Error).message); } finally { setUploading(false); }
   }
 
   async function exportText(copy: boolean) {
@@ -637,6 +680,30 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
 
   const renderMessage = (msg: Message) => {
     if (msg.kind === "summary") return null;
+    if (msg.kind === "attachment") {
+      const a = msg.attachment;
+      return (
+        <div key={msg.id} className="msg user">
+          <Avatar speaker="user" size={36} />
+          <div className="msg-content">
+            <div className="msg-meta">
+              <span className="msg-name">主席（你）</span>
+              <span>{fmtTime(msg.createdAt)}</span>
+            </div>
+            <div className="bubble attachment-card">
+              <FileText size={22} />
+              <div className="attachment-info">
+                <div className="attachment-name">{a?.fileName ?? msg.content}</div>
+                <div className="attachment-meta">
+                  {a ? `${a.pageCount} 頁 · 約 ${a.charCount.toLocaleString()} 字${a.truncated ? " · 內容過長，僅讀取前段" : ""}` : ""}
+                </div>
+                <div className="attachment-note">檔案只在你的瀏覽器解析，不上傳伺服器；解析文字僅供本場會議即時使用，不保存</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+    }
     if (msg.speaker === "user") {
       const isQueued = pendingInterjections > 0 && msg === [...m.messages].reverse().find((x) => x.speaker === "user");
       return (
@@ -890,14 +957,44 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
                 <span className="mention-note">（@Perplexity 也會找熊熊代班）</span>
               </div>
               {err && <div className="input-error">{err}</div>}
+              {(attachments.length > 0 || uploading) && (
+                <div className="attachment-chips">
+                  {attachments.map((a) => (
+                    <span className="attachment-chip" key={a.id}>
+                      <FileText size={13} />
+                      <span className="attachment-chip-name">{a.fileName}</span>
+                      <span className="attachment-chip-meta">{a.pageCount} 頁{a.truncated ? " · 僅前段" : ""}</span>
+                      <button aria-label={`移除附件 ${a.fileName}`}
+                        onClick={() => setAttachments((prev) => prev.filter((x) => x.id !== a.id))}>
+                        <X size={13} />
+                      </button>
+                    </span>
+                  ))}
+                  {uploading && (
+                    <span className="attachment-chip">
+                      <Loader2 size={13} className="spin" />在瀏覽器解析 PDF 中…
+                    </span>
+                  )}
+                  <span className="attachment-privacy">
+                    檔案只在你的瀏覽器解析，不上傳伺服器；解析文字僅供本場會議即時使用，不保存
+                  </span>
+                </div>
+              )}
               <div className="input-row">
                 <button className={`at-btn${showMentions ? " on" : ""}`}
                   onClick={() => setShowMentions(!showMentions)} aria-label="指定員工回答">@</button>
+                <button className="attach-btn" disabled={uploading || attachments.length >= PDF_MAX_FILES}
+                  onClick={() => fileInputRef.current?.click()}
+                  aria-label="上傳 PDF 附件" title="上傳 PDF（最多 10MB、50 頁；檔案只在你的瀏覽器解析，不上傳伺服器）">
+                  {uploading ? <Loader2 size={18} className="spin" /> : <Paperclip size={18} />}
+                </button>
+                <input ref={fileInputRef} type="file" accept="application/pdf,.pdf" hidden
+                  onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) uploadPdf(f); }} />
                 <textarea rows={2} value={draft} maxLength={500}
                   placeholder={m.status === "done" ? "繼續追問…" : "隨時插話追問…"}
                   onChange={(e) => setDraft(e.target.value)}
                   onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); interject(); } }} />
-                <button className="send-btn" disabled={!draft.trim() || m.status === "done"} onClick={interject}>
+                <button className="send-btn" disabled={!draft.trim()} onClick={interject}>
                   <Send size={17} />插話
                 </button>
               </div>

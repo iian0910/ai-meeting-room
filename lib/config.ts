@@ -19,6 +19,10 @@ export const config = {
   maxTopicChars: num(process.env.MAX_TOPIC_CHARS, 200),
   maxDetailChars: num(process.env.MAX_DETAIL_CHARS, 1000),
   maxInterjectionChars: num(process.env.MAX_INTERJECTION_CHARS, 500),
+  // PDF 附件上限（個資與費用防線；檔案在瀏覽器解析，10MB 大小上限由前端把關）
+  pdfMaxPages: num(process.env.PDF_MAX_PAGES, 50),
+  pdfMaxTextChars: num(process.env.PDF_MAX_TEXT_CHARS, 60_000),
+  pdfMaxUploadsPerMeeting: num(process.env.PDF_MAX_UPLOADS_PER_MEETING, 3),
 };
 
 /** 回傳設定問題清單；空陣列代表可正常運作。MOCK 模式不需要金鑰與資料庫。 */
