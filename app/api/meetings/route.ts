@@ -1,0 +1,64 @@
+import { NextResponse } from "next/server";
+import { config } from "@/lib/config";
+import { bad, ipHash, setupError, visitorId } from "@/lib/http";
+import { buildQueue, todayTaipei, uid } from "@/lib/meeting";
+import { store } from "@/lib/store";
+import type { Meeting, Mode } from "@/lib/types";
+
+export const dynamic = "force-dynamic";
+export const maxDuration = 300;
+
+export async function GET() {
+  const err = setupError(); if (err) return err;
+  const vid = await visitorId();
+  const meetings = await store().listByVisitor(vid);
+  return NextResponse.json({
+    meetings: meetings.map((m) => ({
+      id: m.id, topic: m.topic, mode: m.mode, status: m.status,
+      messageCount: m.messages.length, createdAt: m.createdAt,
+    })),
+  });
+}
+
+export async function POST(req: Request) {
+  const err = setupError(); if (err) return err;
+  const body = await req.json().catch(() => ({}));
+  const topic = String(body.topic ?? "").trim();
+  if (!topic) return bad("請輸入會議議題");
+  if (topic.length > config.maxTopicChars) return bad(`議題最多 ${config.maxTopicChars} 字`);
+  const detail = (v: unknown) => String(v ?? "").trim().slice(0, config.maxDetailChars);
+  const mode: Mode = ["quick", "standard", "deep"].includes(body.mode) ? body.mode : "standard";
+
+  const vid = await visitorId();
+  const hash = await ipHash();
+  const day = todayTaipei();
+  const db = store();
+  if ((await db.countByDay(day)) >= config.siteDailyMeetings)
+    return bad("今天的會議額度已經用完，明天再來開會吧 🧸", 429);
+  if ((await db.countByDay(day, hash)) >= config.perIpDailyMeetings)
+    return bad(`每人每天最多開 ${config.perIpDailyMeetings} 場會議，今天的額度用完了，明天再來吧 🧸`, 429);
+
+  let background = detail(body.background);
+  if (body.continueFromId) {
+    const prev = await db.get(String(body.continueFromId));
+    if (prev && prev.visitorId === vid && prev.summary) {
+      background = [background, `延續上一場會議「${prev.topic}」。上次結論：${prev.summary.conclusion}；待辦：${prev.summary.nextActions.join("、")}`]
+        .filter(Boolean).join("\n");
+    }
+  }
+
+  const meeting: Meeting = {
+    id: uid(), visitorId: vid, ipHash: hash, day,
+    topic, background, goal: detail(body.goal), constraints: detail(body.constraints), desired: detail(body.desired),
+    mode, status: "running", paused: false,
+    queue: buildQueue(mode), messages: [], interjectionCount: 0,
+    createdAt: Date.now(), updatedAt: Date.now(),
+  };
+  await db.put(meeting);
+  return NextResponse.json({ meeting: publicMeeting(meeting) }, { status: 201 });
+}
+
+export function publicMeeting(m: Meeting) {
+  const { visitorId: _v, ipHash: _i, ...rest } = m;
+  return rest;
+}

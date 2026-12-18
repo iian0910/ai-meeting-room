@@ -1,0 +1,908 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  ArrowLeft, ChevronDown, Download, Flag, Flame, Handshake, History, Lightbulb,
+  ListChecks, Loader2, MessageCircleReply, MessagesSquare, MoreVertical, Pause,
+  Play, Plus, RotateCcw, Scale, Send, ShieldCheck, Sparkles, Trash2,
+  TriangleAlert, X, Zap,
+} from "lucide-react";
+import { EMPLOYEES, type Meeting, type Message, type Mode, type Speaker, type Summary } from "@/lib/types";
+
+interface View {
+  meeting: Meeting;
+  waitingSpeaker: Speaker | null;
+  waitingMs: number;
+  canRetry: boolean;
+  failedSpeaker: Speaker | null;
+  error: string | null;
+  mock: boolean;
+}
+interface HistoryItem { id: string; topic: string; mode: Mode; status: string; messageCount: number; createdAt: number }
+interface ContinueFrom { id: string; topic: string }
+
+const MODE_LABEL: Record<Mode, string> = { quick: "快速", standard: "標準", deep: "深入" };
+const MODE_DESC: Record<Mode, string> = {
+  quick: "一輪發言，簡短扼要",
+  standard: "兩輪討論，回應與挑戰",
+  deep: "三輪辯論，詳細深入",
+};
+const STATUS_LABEL: Record<string, string> = { running: "進行中", awaiting_summary: "待總結", done: "已結束" };
+
+const EMP: Record<Exclude<Speaker, "user">, { name: string; role: string; color: string; abbr?: string }> = {
+  host: { name: "熊熊", role: "主持人 · 開場、控場、總結", color: "#d98a2b" },
+  chatgpt: { name: "ChatGPT", role: "方案發想＋事實查證", color: "#0e9f7a", abbr: "GPT" },
+  gemini: { name: "Gemini", role: "資訊整理與多角度比較", color: "#4a7ddb", abbr: "G" },
+  claude: { name: "Claude", role: "邏輯與風險檢視", color: "#d97757", abbr: "C" },
+  substitute: { name: "熊熊代班", role: "外部觀點與反方挑戰（原 Perplexity 座位）", color: "#7c5cbf" },
+};
+const ROSTER: Speaker[] = ["host", ...EMPLOYEES];
+
+async function api(path: string, init?: RequestInit) {
+  const res = await fetch(path, { headers: { "content-type": "application/json" }, ...init });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.message || data.error || `請求失敗（${res.status}）`);
+  return data;
+}
+
+function fmtTime(ts: number) {
+  const d = new Date(ts);
+  return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+function stanceClass(stance: string) {
+  if (stance === "支持" || stance === "贊成") return "agree";
+  if (stance === "反對") return "oppose";
+  if (stance === "保留") return "reserve";
+  return "";
+}
+function stanceLabel(stance: string) {
+  return stance === "支持" ? "贊成" : stance;
+}
+
+function Avatar({ speaker, size, speaking = false }: { speaker: Speaker; size: number; speaking?: boolean }) {
+  const style: React.CSSProperties = { width: size, height: size };
+  if (speaker === "host") {
+    return (
+      <span className={`avatar bear${speaking ? " speaking" : ""}`} style={style}>
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img src="/xiongxiong.png" alt="熊熊" />
+      </span>
+    );
+  }
+  if (speaker === "substitute") {
+    return (
+      <span className={`avatar sub${speaking ? " speaking" : ""}`} style={style}>
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img src="/xiongxiong.png" alt="熊熊代班" />
+        <span className="sub-badge">代班</span>
+      </span>
+    );
+  }
+  if (speaker === "user") {
+    return (
+      <span className="avatar" style={{ ...style, background: "var(--accent)", color: "var(--on-accent)", fontSize: size * 0.45 }}>
+        主
+      </span>
+    );
+  }
+  const emp = EMP[speaker];
+  const abbr = emp.abbr ?? "";
+  return (
+    <span
+      className={`avatar emp${speaking ? " speaking" : ""}`}
+      style={{
+        ...style, background: emp.color,
+        fontSize: size * (abbr.length > 1 ? 0.32 : 0.45),
+        ["--ring" as string]: emp.color,
+        ["--pulse-color" as string]: `${emp.color}73`,
+        boxShadow: speaking ? undefined : "none",
+      }}
+    >
+      {abbr}
+    </span>
+  );
+}
+
+function Badge({ speaker }: { speaker: Speaker }) {
+  if (speaker === "substitute") return <span className="badge substitute">熊熊代班</span>;
+  if (speaker === "chatgpt" || speaker === "gemini" || speaker === "claude")
+    return <span className="badge connected">已串接</span>;
+  return null;
+}
+
+/** 簡易富文字：段落、條列、編號、連結 */
+function RichText({ text }: { text: string }) {
+  const renderInline = (line: string, key: number) => {
+    const parts: React.ReactNode[] = [];
+    const re = /\[([^\]]+)\]\((https?:[^)\s]+)\)|(https?:\/\/[^\s）)]+)/g;
+    let last = 0, m: RegExpExecArray | null, i = 0;
+    while ((m = re.exec(line))) {
+      if (m.index > last) parts.push(line.slice(last, m.index));
+      const url = m[2] ?? m[3];
+      parts.push(<a key={i++} href={url} target="_blank" rel="noreferrer">{m[1] ?? url}</a>);
+      last = m.index + m[0].length;
+    }
+    if (last < line.length) parts.push(line.slice(last));
+    return <span key={key}>{parts}</span>;
+  };
+  const blocks = text.split(/\n{2,}/).filter((b) => b.trim());
+  return (
+    <div className="bubble-body">
+      {blocks.map((block, bi) => {
+        const lines = block.split("\n").map((l) => l.trim()).filter(Boolean);
+        const isList = lines.every((l) => /^([-*•]|\d+[.)、])\s*/.test(l));
+        if (isList && lines.length > 0) {
+          return (
+            <ul key={bi}>
+              {lines.map((l, li) => {
+                const num = l.match(/^(\d+)[.)、]\s*/);
+                const content = l.replace(/^([-*•]|\d+[.)、])\s*/, "");
+                return (
+                  <li key={li}>
+                    {num ? <span className="num">{num[1]}.</span> : <span className="bullet">•</span>}
+                    {renderInline(content, li)}
+                  </li>
+                );
+              })}
+            </ul>
+          );
+        }
+        return <p key={bi}>{lines.map((l, li) => <span key={li}>{li > 0 && <br />}{renderInline(l, li)}</span>)}</p>;
+      })}
+    </div>
+  );
+}
+
+export default function Page() {
+  const [mock, setMock] = useState(false);
+  const [problems, setProblems] = useState<string[]>([]);
+  const [history, setHistory] = useState<HistoryItem[]>([]);
+  const [view, setView] = useState<View | null>(null);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [continueFrom, setContinueFrom] = useState<ContinueFrom | null>(null);
+
+  const loadHistory = useCallback(async () => {
+    try { setHistory((await api("/api/meetings")).meetings); } catch (e) { setError(String((e as Error).message)); }
+  }, []);
+
+  const openMeeting = useCallback(async (id: string) => {
+    const v = await api(`/api/meetings/${id}`);
+    localStorage.setItem("xiong_open_meeting", id);
+    setView(v);
+  }, []);
+
+  useEffect(() => {
+    api("/api/config").then((c) => { setMock(c.mock); setProblems(c.problems); }).catch(() => {});
+    loadHistory();
+    const openId = localStorage.getItem("xiong_open_meeting");
+    if (openId) {
+      openMeeting(openId).catch(() => localStorage.removeItem("xiong_open_meeting")).finally(() => setLoading(false));
+    } else {
+      setLoading(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  function closeMeeting() {
+    localStorage.removeItem("xiong_open_meeting");
+    setView(null);
+    loadHistory();
+  }
+
+  if (loading) {
+    return (
+      <div className="loading">
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img src="/xiongxiong.png" alt="熊熊" />
+        <p>熊熊正在開會議室的門…</p>
+      </div>
+    );
+  }
+
+  return (
+    <>
+      {mock && <div className="banner">模擬模式（MOCK_AI=1）：所有發言都是假的，僅供本機測試，正式部署請勿開啟。</div>}
+      {problems.length > 0 && <div className="banner">會議室尚未設定完成：{problems.join("；")}。請參考 README 部署教學。</div>}
+      {view
+        ? <Room
+            view={view} setView={setView} onClose={closeMeeting} history={history} reloadHistory={loadHistory}
+            onOpen={openMeeting}
+            onContinue={(c) => { setContinueFrom(c); closeMeeting(); }}
+          />
+        : <Home
+            history={history} error={error} onOpen={openMeeting} reload={loadHistory}
+            continueFrom={continueFrom} setContinueFrom={setContinueFrom}
+            onCreated={(v) => { localStorage.setItem("xiong_open_meeting", v.meeting.id); setContinueFrom(null); setView(v); }}
+          />}
+    </>
+  );
+}
+
+function HistoryPanel({ history, currentId, onOpen, onContinue, reload }: {
+  history: HistoryItem[]; currentId?: string;
+  onOpen: (id: string) => void; onContinue: (c: ContinueFrom) => void; reload: () => void;
+}) {
+  const [confirmId, setConfirmId] = useState<string | null>(null);
+  async function remove(id: string) {
+    await api(`/api/meetings/${id}`, { method: "DELETE" }).catch(() => {});
+    setConfirmId(null);
+    reload();
+  }
+  return (
+    <section className="history-panel">
+      <div className="history-title"><History size={18} />會議紀錄</div>
+      {history.length === 0
+        ? <p className="history-empty">還沒有會議紀錄，開一場試試吧。</p>
+        : (
+          <div className="history-list">
+            {history.map((h) => (
+              <div className={`history-item${h.id === currentId ? " current" : ""}`} key={h.id}>
+                <button className="history-topic" onClick={() => onOpen(h.id)}>{h.topic}</button>
+                <div className="history-meta">
+                  <span>{fmtTime(h.createdAt)}</span>
+                  <span>{MODE_LABEL[h.mode]}模式</span>
+                  <span className="chip accent">{STATUS_LABEL[h.status] ?? h.status}</span>
+                  <span>{h.messageCount} 則發言</span>
+                </div>
+                {confirmId === h.id ? (
+                  <div className="history-confirm">
+                    確定刪除這場會議？
+                    <div className="row">
+                      <button className="yes" onClick={() => remove(h.id)}>刪除</button>
+                      <button className="no" onClick={() => setConfirmId(null)}>取消</button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="history-actions">
+                    {h.status === "done" && (
+                      <button className="continue" onClick={() => onContinue({ id: h.id, topic: h.topic })}>
+                        <MessageCircleReply size={13} />延續討論
+                      </button>
+                    )}
+                    <button className="delete" onClick={() => setConfirmId(h.id)}>
+                      <Trash2 size={13} />刪除
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+    </section>
+  );
+}
+
+function Home({ history, error, onOpen, onCreated, reload, continueFrom, setContinueFrom }: {
+  history: HistoryItem[]; error: string;
+  onOpen: (id: string) => void; onCreated: (v: View) => void; reload: () => void;
+  continueFrom: ContinueFrom | null; setContinueFrom: (c: ContinueFrom | null) => void;
+}) {
+  const [topic, setTopic] = useState("");
+  const [mode, setMode] = useState<Mode>("standard");
+  const [showDetail, setShowDetail] = useState(false);
+  const [detail, setDetail] = useState({ background: "", goal: "", constraints: "", desired: "" });
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+
+  useEffect(() => {
+    if (continueFrom) setTopic(continueFrom.topic);
+  }, [continueFrom]);
+
+  async function create() {
+    setBusy(true); setErr("");
+    try {
+      const { meeting } = await api("/api/meetings", {
+        method: "POST",
+        body: JSON.stringify({ topic, mode, ...detail, continueFromId: continueFrom?.id }),
+      });
+      onCreated(await api(`/api/meetings/${meeting.id}`));
+    } catch (e) { setErr((e as Error).message); } finally { setBusy(false); }
+  }
+
+  const modeIcons: Record<Mode, React.ReactNode> = {
+    quick: <Zap size={20} />, standard: <MessagesSquare size={20} />, deep: <Flame size={20} />,
+  };
+
+  return (
+    <main className="home">
+      <div className="home-grid">
+        <div>
+          <div className="hero">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src="/xiongxiong.png" alt="熊熊" />
+            <div>
+              <h1>今天要開什麼會？</h1>
+              <p>熊熊主持，ChatGPT、Gemini、Claude 與熊熊代班依序發言、互相挑戰、查證事實，最後整理成總結卡。不用註冊，開一場試試。</p>
+            </div>
+          </div>
+
+          <section className="form-card">
+            {continueFrom && (
+              <div className="continue-bar">
+                <MessageCircleReply size={16} />
+                <span>延續上一場會議「{continueFrom.topic}」繼續討論，員工會先看過之前的結論與待辦。</span>
+                <button onClick={() => setContinueFrom(null)} aria-label="取消延續"><X size={16} /></button>
+              </div>
+            )}
+            <label className="form-label" htmlFor="topic">會議議題</label>
+            <input id="topic" className="topic-input" placeholder="輸入議題，例如：週末要去爬山還是看電影？" value={topic}
+              maxLength={200} onChange={(e) => setTopic(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && topic.trim() && !busy && create()} />
+            <span className="form-label mode-label">會議模式</span>
+            <div className="modes">
+              {(Object.keys(MODE_LABEL) as Mode[]).map((m) => (
+                <button key={m} className={`mode-card${mode === m ? " on" : ""}`} onClick={() => setMode(m)}>
+                  {modeIcons[m]}
+                  <span className="mode-name">{MODE_LABEL[m]}模式</span>
+                  <span className="mode-desc">{MODE_DESC[m]}</span>
+                </button>
+              ))}
+            </div>
+            <button className={`detail-toggle${showDetail ? " open" : ""}`} onClick={() => setShowDetail(!showDetail)}>
+              詳細設定<ChevronDown size={16} />
+            </button>
+            {showDetail && (
+              <div className="detail-grid">
+                {([
+                  ["background", "背景", "補充議題背景…"],
+                  ["goal", "目標", "這場會議想達成什麼…"],
+                  ["constraints", "限制", "預算、時間等限制…"],
+                  ["desired", "希望產出", "希望最後得到什麼…"],
+                ] as const).map(([key, label, ph]) => (
+                  <div className="detail-field" key={key}>
+                    <label htmlFor={`detail-${key}`}>{label}</label>
+                    <textarea id={`detail-${key}`} rows={2} placeholder={ph} value={detail[key]}
+                      maxLength={1000} onChange={(e) => setDetail({ ...detail, [key]: e.target.value })} />
+                  </div>
+                ))}
+              </div>
+            )}
+            <button className="start-btn" disabled={busy || !topic.trim()} onClick={create}>
+              {busy ? <Loader2 size={19} className="spin" /> : <Sparkles size={19} />}
+              {busy ? "正在召集員工…" : "開始開會"}
+            </button>
+            {(err || error) && <p className="form-error">{err || error}</p>}
+          </section>
+
+          <section className="roster">
+            <h2>員工名單</h2>
+            <p className="roster-sub">ChatGPT、Gemini、Claude 已串接真實 API；熊熊代班坐在原 Perplexity 座位。</p>
+            <div className="roster-grid">
+              {ROSTER.map((s) => (
+                <div className="emp-card" key={s}
+                  style={s !== "host" ? { borderTop: `3px solid ${EMP[s as Exclude<Speaker, "user">].color}` } : undefined}>
+                  <div className="emp-card-top">
+                    <Avatar speaker={s} size={44} />
+                    <Badge speaker={s} />
+                  </div>
+                  <div className="emp-name">{EMP[s as Exclude<Speaker, "user">].name}</div>
+                  <div className="emp-role">{EMP[s as Exclude<Speaker, "user">].role}</div>
+                </div>
+              ))}
+            </div>
+          </section>
+        </div>
+
+        <div className="home-history">
+          <HistoryPanel history={history} onOpen={onOpen} reload={reload}
+            onContinue={(c) => { setContinueFrom(c); window.scrollTo({ top: 0, behavior: "smooth" }); }} />
+        </div>
+      </div>
+    </main>
+  );
+}
+
+function SummaryCard({ summary }: { summary: Summary }) {
+  return (
+    <div className="summary-card">
+      <div className="summary-head">
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img src="/xiongxiong.png" alt="熊熊" />
+        <div>
+          <div className="summary-title">會議總結卡</div>
+          <div className="summary-sub">熊熊主持整理</div>
+        </div>
+      </div>
+      <div className="summary-body">
+        <section className="summary-section">
+          <h4><Flag size={16} />結論</h4>
+          <p className="summary-conclusion">{summary.conclusion}</p>
+        </section>
+        {summary.consensus.length > 0 && (
+          <section className="summary-section">
+            <h4><Handshake size={16} />共識</h4>
+            <ul className="summary-list">{summary.consensus.map((x, i) => <li key={i}>{x}</li>)}</ul>
+          </section>
+        )}
+        {summary.disagreements.length > 0 && (
+          <section className="summary-section">
+            <h4><Scale size={16} />分歧</h4>
+            <div className="disagree-list">
+              {summary.disagreements.map((x, i) => <div className="disagree-item" key={i}>{x}</div>)}
+            </div>
+          </section>
+        )}
+        {summary.recommendation && (
+          <section className="summary-section">
+            <h4><Lightbulb size={16} />建議方案</h4>
+            <p className="summary-text">{summary.recommendation}</p>
+          </section>
+        )}
+        {summary.risks.length > 0 && (
+          <section className="summary-section">
+            <h4><TriangleAlert size={16} />風險與未解問題</h4>
+            <ul className="summary-list">{summary.risks.map((x, i) => <li key={i}>{x}</li>)}</ul>
+          </section>
+        )}
+        {summary.nextActions.length > 0 && (
+          <section className="summary-section">
+            <h4><ListChecks size={16} />下一步行動</h4>
+            <div className="todo-list">
+              {summary.nextActions.map((x, i) => {
+                const owner = x.match(/^(.{1,12}?)[：:]\s*(.+)$/);
+                return (
+                  <div className="todo-item" key={i}>
+                    <span className="todo-box" />
+                    <span>{owner ? owner[2] : x}</span>
+                    {owner && <span className="owner">{owner[1]}</span>}
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        )}
+        {summary.stances.length > 0 && (
+          <section className="summary-section stances">
+            <h4>員工最終立場</h4>
+            <div className="stance-grid">
+              {summary.stances.map((s) => (
+                <div className="stance-cell" key={s.speaker}
+                  style={{ borderTop: `3px solid ${EMP[s.speaker as Exclude<Speaker, "user">].color}` }}>
+                  <div className="stance-cell-top">
+                    <span className="stance-name">{EMP[s.speaker as Exclude<Speaker, "user">].name}</span>
+                    <span className={`stance-chip ${stanceClass(s.stance)}`}>{stanceLabel(s.stance)}</span>
+                  </div>
+                  <div className="stance-note">{s.note}</div>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContinue }: {
+  view: View; setView: (v: View) => void; onClose: () => void;
+  history: HistoryItem[]; reloadHistory: () => void;
+  onOpen: (id: string) => void; onContinue: (c: ContinueFrom) => void;
+}) {
+  const m = view.meeting;
+  const [draft, setDraft] = useState(() => localStorage.getItem(`xiong_draft_${m.id}`) ?? "");
+  const [showMentions, setShowMentions] = useState(false);
+  const [menu, setMenu] = useState(false);
+  const [showTopic, setShowTopic] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [reconnect, setReconnect] = useState(false);
+  const [err, setErr] = useState("");
+  const advancing = useRef(false);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const viewRef = useRef(view);
+  viewRef.current = view;
+
+  const act = useCallback(async (action: string, extra: Record<string, unknown> = {}): Promise<any> => {
+    const v = await api(`/api/meetings/${m.id}`, { method: "POST", body: JSON.stringify({ action, ...extra }) });
+    if (v.meeting) setView(v);
+    return v;
+  }, [m.id, setView]);
+
+  // 輪詢會議狀態；需要推進時呼叫 advance（伺服器佇列決定順序）
+  useEffect(() => {
+    let stop = false;
+    const tick = async () => {
+      if (stop || advancing.current) return;
+      const cur = viewRef.current;
+      const cm = cur.meeting;
+      const hasPending = cm.queue.some((s) => s.state === "pending");
+      const hasFailed = cm.queue.some((s) => s.state === "failed");
+      try {
+        if (!cm.paused && cm.status !== "done" && hasPending && !cur.waitingSpeaker && !hasFailed) {
+          advancing.current = true;
+          try { await act("advance"); } finally { advancing.current = false; }
+        } else {
+          setView(await api(`/api/meetings/${cm.id}`));
+        }
+        setReconnect(false);
+      } catch { setReconnect(true); }
+    };
+    const t = setInterval(tick, 2500);
+    tick();
+    return () => { stop = true; clearInterval(t); };
+  }, [act, setView]);
+
+  useEffect(() => { reloadHistory(); }, [m.status, reloadHistory]);
+
+  useEffect(() => {
+    scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
+  }, [m.messages.length, view.waitingSpeaker, m.summary]);
+
+  useEffect(() => { localStorage.setItem(`xiong_draft_${m.id}`, draft); }, [draft, m.id]);
+
+  async function interject() {
+    if (!draft.trim()) return;
+    setErr("");
+    try {
+      await act("interject", { text: draft.trim() });
+      setDraft(""); setShowMentions(false);
+    } catch (e) { setErr((e as Error).message); }
+  }
+
+  async function exportText(copy: boolean) {
+    const { text } = await act("export");
+    if (copy) {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } else {
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob([text], { type: "text/markdown" }));
+      a.download = `會議紀錄-${m.topic}.md`;
+      a.click();
+    }
+    setMenu(false);
+  }
+
+  async function deleteMeeting() {
+    await api(`/api/meetings/${m.id}`, { method: "DELETE" }).catch(() => {});
+    onClose();
+  }
+
+  const waitingStep = m.queue.find((s) => s.state === "waiting");
+  const nextStep = m.queue.find((s) => s.state === "pending");
+  const pendingInterjections = m.queue.filter((s) => s.type === "interjection" && s.state === "pending").length;
+  const summarizing = waitingStep?.type === "summary";
+
+  const stateOf = (s: Speaker): { text: string; active: boolean } => {
+    if (waitingStep?.speaker === s) {
+      if (s === "host") return { text: waitingStep.type === "interjection" ? "回答中" : "主持中", active: true };
+      if (waitingStep.type === "factcheck") return { text: "查證中", active: true };
+      return { text: "發言中", active: true };
+    }
+    if (nextStep?.speaker === s && m.status !== "done") return { text: "下一位", active: false };
+    if (s === "chatgpt" && m.queue.some((x) => x.type === "factcheck" && x.state === "pending"))
+      return { text: "待查證", active: false };
+    if (m.messages.some((x) => x.speaker === s)) return { text: "已發言", active: false };
+    return { text: "等待中", active: false };
+  };
+
+  const progress = m.paused ? "已暫停" : STATUS_LABEL[m.status];
+  const subtitle = `${MODE_LABEL[m.mode]}模式 · ${progress} · ChatGPT、Gemini、Claude 已串接`;
+
+  const topicDetail = (
+    <dl>
+      <div><dt>議題</dt><dd>{m.topic}</dd></div>
+      {m.background && <div><dt>背景</dt><dd>{m.background}</dd></div>}
+      {m.goal && <div><dt>目標</dt><dd>{m.goal}</dd></div>}
+      {m.constraints && <div><dt>限制</dt><dd>{m.constraints}</dd></div>}
+      {m.desired && <div><dt>希望產出</dt><dd>{m.desired}</dd></div>}
+      {!m.background && !m.goal && !m.constraints && !m.desired && (
+        <div><dt>詳細設定</dt><dd>未填寫</dd></div>
+      )}
+    </dl>
+  );
+
+  const mentionPills = ["@熊熊 ", "@ChatGPT ", "@Gemini ", "@Claude ", "@熊熊代班 "].map((t) => (
+    <button key={t} className="mention-pill"
+      onClick={() => setDraft(t + draft.replace(/^@\S+\s*/, ""))}>{t.trim()}</button>
+  ));
+
+  const renderMessage = (msg: Message) => {
+    if (msg.kind === "summary") return null;
+    if (msg.speaker === "user") {
+      const isQueued = pendingInterjections > 0 && msg === [...m.messages].reverse().find((x) => x.speaker === "user");
+      return (
+        <div key={msg.id} className="msg user">
+          <Avatar speaker="user" size={36} />
+          <div className="msg-content">
+            <div className="msg-meta">
+              {isQueued && <span className="chip accent">排隊中</span>}
+              <span className="msg-name">主席（你）</span>
+              <span>{fmtTime(msg.createdAt)}</span>
+            </div>
+            <div className="bubble user"><RichText text={msg.content} /></div>
+          </div>
+        </div>
+      );
+    }
+    const emp = EMP[msg.speaker as Exclude<Speaker, "user">];
+    const isFactcheck = msg.kind === "factcheck";
+    return (
+      <div key={msg.id} className="msg">
+        <Avatar speaker={msg.speaker} size={36} />
+        <div className="msg-content">
+          <div className="msg-meta">
+            <span className="msg-name">{emp.name}</span>
+            <span className="msg-role">{emp.role}</span>
+            {msg.speaker === "substitute" && <Badge speaker="substitute" />}
+            {isFactcheck
+              ? <span className="chip factcheck"><ShieldCheck size={12} />查證報告（網路查證）</span>
+              : <span className="chip">{msg.kind === "host" ? "主持" : "發言"}</span>}
+            {msg.stance && <span className={`stance-chip ${stanceClass(msg.stance)}`}>{stanceLabel(msg.stance)}</span>}
+            <span>{fmtTime(msg.createdAt)}</span>
+          </div>
+          <div className={`bubble${isFactcheck ? " factcheck" : ""}`}
+            style={msg.speaker !== "host" ? { borderTop: `3px solid ${emp.color}` } : undefined}>
+            <RichText text={msg.content} />
+            {msg.sources && msg.sources.length > 0 && (
+              <ul className="sources">
+                {msg.sources.map((s, i) => (
+                  <li key={i}><a href={s.url} target="_blank" rel="noreferrer">{s.title}</a></li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div className="room">
+      <header className="room-header">
+        <div className="room-header-inner">
+          <button className="back-btn" onClick={onClose} aria-label="返回會議列表">
+            <ArrowLeft size={18} /><span className="back-label">會議列表</span>
+          </button>
+          <div className="room-title-wrap">
+            <div className="room-title">{m.topic}</div>
+            <div className="room-subtitle">{subtitle}</div>
+          </div>
+          <div className="header-actions">
+            <button className="btn-pause" onClick={() => act("pause", { paused: !m.paused })}>
+              {m.paused ? <Play size={16} /> : <Pause size={16} />}
+              {m.paused ? "繼續會議" : "暫停會議"}
+            </button>
+            {m.status !== "done" && (
+              <button className="btn-summarize" onClick={() => act("summarize")}>
+                <Sparkles size={16} />產生總結
+              </button>
+            )}
+          </div>
+          <div className="menu-wrap">
+            <button className="menu-btn" onClick={() => { setMenu(!menu); setConfirmDelete(false); }} aria-label="會議選單">
+              <MoreVertical size={20} />
+            </button>
+            {menu && (
+              <div className="mobile-menu">
+                <div className="menu-head">{subtitle}</div>
+                <button onClick={() => { act("pause", { paused: !m.paused }); setMenu(false); }}>
+                  {m.paused ? <Play size={17} /> : <Pause size={17} />}{m.paused ? "繼續會議" : "暫停會議"}
+                </button>
+                {m.status !== "done" && (
+                  <button className="accent" onClick={() => { act("summarize"); setMenu(false); }}>
+                    <Sparkles size={17} />產生總結
+                  </button>
+                )}
+                <button onClick={() => { setShowTopic(true); setMenu(false); }}>
+                  <MessagesSquare size={17} />議題設定
+                </button>
+                <button onClick={() => exportText(false)}><Download size={17} />匯出紀錄</button>
+                <button onClick={() => exportText(true)}><ListChecks size={17} />{copied ? "已複製" : "複製紀錄"}</button>
+                <button className="accent" onClick={() => onContinue({ id: m.id, topic: m.topic })}>
+                  <MessageCircleReply size={17} />延續討論
+                </button>
+                {confirmDelete ? (
+                  <button className="danger" onClick={deleteMeeting}>
+                    <Trash2 size={17} />確定刪除這場會議？
+                  </button>
+                ) : (
+                  <button className="danger" onClick={() => setConfirmDelete(true)}>
+                    <Trash2 size={17} />刪除會議
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </header>
+
+      <div className="room-main">
+        <aside className="room-history">
+          <HistoryPanel history={history} currentId={m.id} onOpen={onOpen} reload={reloadHistory}
+            onContinue={onContinue} />
+        </aside>
+
+        <section className="chat-col">
+          <div className="seat-bar">
+            <div className="seat-bar-inner">
+              {ROSTER.map((s) => {
+                const st = stateOf(s);
+                return (
+                  <div className="seat" key={s}>
+                    <Avatar speaker={s} size={48} speaking={waitingStep?.speaker === s} />
+                    <span className="seat-name">{EMP[s as Exclude<Speaker, "user">].name}</span>
+                    <span className={`seat-state${st.active ? " active" : ""}`}>{st.text}</span>
+                    <Badge speaker={s} />
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="action-bar">
+            <div className="action-bar-inner">
+              <div className="action-row">
+                <button className="action-btn" onClick={() => setShowTopic(!showTopic)}>
+                  <MessagesSquare size={13} />議題設定
+                </button>
+                <button className="action-btn" onClick={() => exportText(false)}>
+                  <Download size={13} />匯出紀錄
+                </button>
+                <button className="action-btn" onClick={() => exportText(true)}>
+                  <ListChecks size={13} />{copied ? "已複製" : "複製紀錄"}
+                </button>
+                <button className="action-btn accent" onClick={() => onContinue({ id: m.id, topic: m.topic })}>
+                  <MessageCircleReply size={13} />延續討論
+                </button>
+                {confirmDelete ? (
+                  <>
+                    <span style={{ fontSize: 12, fontWeight: 700 }}>確定刪除這場會議？</span>
+                    <button className="action-btn" style={{ background: "#e11d48", color: "#fff", boxShadow: "none" }}
+                      onClick={deleteMeeting}>刪除</button>
+                    <button className="action-btn" onClick={() => setConfirmDelete(false)}>取消</button>
+                  </>
+                ) : (
+                  <button className="action-btn plain" onClick={() => setConfirmDelete(true)}>
+                    <Trash2 size={13} />刪除會議
+                  </button>
+                )}
+              </div>
+              {showTopic && <div className="topic-detail">{topicDetail}</div>}
+            </div>
+          </div>
+
+          <div className="messages" ref={scrollRef} onClick={() => menu && setMenu(false)}>
+            <div className="messages-inner">
+              {m.messages.map(renderMessage)}
+              {m.summary && <SummaryCard summary={m.summary} />}
+
+              {summarizing ? (
+                <div className="typing">
+                  <Avatar speaker="host" size={36} speaking />
+                  <div className="typing-bubble">
+                    熊熊正在整理總結卡…
+                    <span className="typing-dots"><span /><span /><span /></span>
+                  </div>
+                </div>
+              ) : view.waitingSpeaker && (
+                <div className="typing">
+                  <Avatar speaker={view.waitingSpeaker} size={36} speaking />
+                  <div className="typing-bubble">
+                    {waitingStep?.type === "factcheck"
+                      ? "ChatGPT 查證中（網路搜尋）"
+                      : `${EMP[view.waitingSpeaker as Exclude<Speaker, "user">].name} 發言中${view.waitingSpeaker === "host" || view.waitingSpeaker === "substitute" ? "" : "（真實 API）"}`}
+                    <span className="typing-dots"><span /><span /><span /></span>
+                  </div>
+                </div>
+              )}
+
+              {m.paused && m.status !== "done" && (
+                <div className="notice paused">
+                  會議已暫停 <span className="dim">員工會停在目前進度，按繼續後接著發言。</span>
+                  <button className="notice-btn" onClick={() => act("pause", { paused: false })}>繼續會議</button>
+                </div>
+              )}
+
+              {m.status === "awaiting_summary" && !m.summary && (
+                <div className="await-summary">
+                  <div className="await-title">員工都發言完畢了</div>
+                  <div className="await-desc">查證報告也完成了，讓熊熊整理成總結卡吧。</div>
+                  <button onClick={() => act("summarize")}>產生總結</button>
+                </div>
+              )}
+
+              {reconnect && (
+                <div className="notice wait">連線中斷，正在重新連接…（你的輸入不會消失）</div>
+              )}
+              {view.error && (
+                <div className="notice error">
+                  {view.failedSpeaker
+                    ? `${EMP[view.failedSpeaker as Exclude<Speaker, "user">].name} 的回覆失敗：${view.error}`
+                    : view.error}
+                  {view.failedSpeaker && (
+                    <button className="notice-btn" onClick={() => act("retry")}>
+                      重新呼叫 {EMP[view.failedSpeaker as Exclude<Speaker, "user">].name}
+                    </button>
+                  )}
+                </div>
+              )}
+              {!view.error && view.canRetry && view.waitingSpeaker && (
+                <div className="notice wait">
+                  {EMP[view.waitingSpeaker as Exclude<Speaker, "user">].name} 已經等了一陣子，可能呼叫遺失了。
+                  <button className="notice-btn" onClick={() => act("retry")}>
+                    重新呼叫 {EMP[view.waitingSpeaker as Exclude<Speaker, "user">].name}
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="input-area">
+            <div className="input-inner">
+              <div className="mention-row">
+                <span className="mention-label">指定回答：</span>
+                {mentionPills}
+                <span className="mention-note">（@Perplexity 也會找熊熊代班）</span>
+                {pendingInterjections > 0 && (
+                  <span className="queue-count">{pendingInterjections} 個問題排隊中</span>
+                )}
+              </div>
+              <div className={`mention-row mobile${showMentions ? " show" : ""}`}>
+                {mentionPills}
+                <span className="mention-note">（@Perplexity 也會找熊熊代班）</span>
+              </div>
+              {err && <div className="input-error">{err}</div>}
+              <div className="input-row">
+                <button className={`at-btn${showMentions ? " on" : ""}`}
+                  onClick={() => setShowMentions(!showMentions)} aria-label="指定員工回答">@</button>
+                <textarea rows={2} value={draft} maxLength={500}
+                  placeholder={m.status === "done" ? "繼續追問…" : "隨時插話追問…"}
+                  onChange={(e) => setDraft(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); interject(); } }} />
+                <button className="send-btn" disabled={!draft.trim() || m.status === "done"} onClick={interject}>
+                  <Send size={17} />插話
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <aside className="room-side">
+          <div className="side-title">員工分工</div>
+          <div className="side-list">
+            {ROSTER.map((s) => (
+              <div className="side-row" key={s}>
+                <Avatar speaker={s} size={36} speaking={waitingStep?.speaker === s} />
+                <div className="side-info">
+                  <div className="side-name">
+                    {EMP[s as Exclude<Speaker, "user">].name}
+                    <Badge speaker={s} />
+                  </div>
+                  <div className="side-role">{EMP[s as Exclude<Speaker, "user">].role}</div>
+                </div>
+                <span className="side-state">{stateOf(s).text}</span>
+              </div>
+            ))}
+          </div>
+          <div className="side-note">
+            ChatGPT、Gemini、Claude 是真實串接的 API；熊熊代班坐在原 Perplexity 座位，由熊熊親自發言挑戰共識，不是 Perplexity 本人。查證報告由 ChatGPT 開啟網路搜尋完成。
+          </div>
+          <div className="side-meta">
+            <div><b>模式</b>　{MODE_LABEL[m.mode]}模式</div>
+            <div><b>狀態</b>　{progress}</div>
+            <div><b>開始時間</b>　{fmtTime(m.createdAt)}</div>
+          </div>
+          <button className="side-new" onClick={onClose}><Plus size={15} />開一場新會議</button>
+        </aside>
+      </div>
+
+      {showTopic && (
+        <div className="sheet-overlay" onClick={() => setShowTopic(false)}>
+          <div className="sheet" onClick={(e) => e.stopPropagation()}>
+            <div className="sheet-head">
+              <span className="sheet-title">議題設定</span>
+              <button className="sheet-close" onClick={() => setShowTopic(false)} aria-label="關閉">
+                <X size={18} />
+              </button>
+            </div>
+            <div className="topic-detail" style={{ marginTop: 0, boxShadow: "none", padding: 0 }}>{topicDetail}</div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
