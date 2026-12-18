@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  ArrowLeft, ChevronDown, Download, Flag, Flame, Handshake, History, Lightbulb,
+  ArrowDown, ArrowLeft, ChevronDown, Download, Flag, Flame, Handshake, History, Lightbulb,
   ListChecks, Loader2, MessageCircleReply, MessagesSquare, MoreVertical, Pause,
   Play, Plus, RotateCcw, Scale, Send, ShieldCheck, Sparkles, Trash2,
   TriangleAlert, X, Zap,
@@ -491,6 +491,32 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
   const [err, setErr] = useState("");
   const advancing = useRef(false);
   const scrollRef = useRef<HTMLDivElement>(null);
+  // 是否貼在底部：只有貼底時新訊息才自動捲到底，使用者往上捲後不打擾
+  const stickBottomRef = useRef(true);
+  const suppressScrollRef = useRef(0);
+  const prevMsgCountRef = useRef<number | null>(null);
+  const [showJumpBottom, setShowJumpBottom] = useState(false);
+
+  const scrollToBottom = useCallback((behavior: ScrollBehavior = "smooth") => {
+    const el = scrollRef.current;
+    if (!el) return;
+    stickBottomRef.current = true;
+    setShowJumpBottom(false);
+    suppressScrollRef.current = Date.now() + 700;
+    el.scrollTo({ top: el.scrollHeight, behavior });
+  }, []);
+
+  const onMessagesScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (dist < 120) {
+      stickBottomRef.current = true;
+      setShowJumpBottom(false);
+    } else if (Date.now() > suppressScrollRef.current) {
+      stickBottomRef.current = false;
+    }
+  };
   const viewRef = useRef(view);
   viewRef.current = view;
 
@@ -527,8 +553,16 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
   useEffect(() => { reloadHistory(); }, [m.status, reloadHistory]);
 
   useEffect(() => {
-    scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
-  }, [m.messages.length, view.waitingSpeaker, m.summary]);
+    const prev = prevMsgCountRef.current;
+    prevMsgCountRef.current = m.messages.length;
+    if (prev === null) {
+      scrollToBottom("auto"); // 首次進入會議室直接到最新訊息
+    } else if (stickBottomRef.current) {
+      scrollToBottom("smooth");
+    } else if (m.messages.length > prev) {
+      setShowJumpBottom(true); // 使用者在看舊訊息：不拉走畫面，只提示有新訊息
+    }
+  }, [m.messages.length, view.waitingSpeaker, m.summary, scrollToBottom]);
 
   useEffect(() => { localStorage.setItem(`xiong_draft_${m.id}`, draft); }, [draft, m.id]);
 
@@ -538,6 +572,7 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
     try {
       await act("interject", { text: draft.trim() });
       setDraft(""); setShowMentions(false);
+      requestAnimationFrame(() => scrollToBottom("smooth")); // 自己送出插話，捲到底看回答
     } catch (e) { setErr((e as Error).message); }
   }
 
@@ -666,11 +701,9 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
               {m.paused ? <Play size={16} /> : <Pause size={16} />}
               {m.paused ? "繼續會議" : "暫停會議"}
             </button>
-            {m.status !== "done" && (
-              <button className="btn-summarize" onClick={() => act("summarize")}>
-                <Sparkles size={16} />產生總結
-              </button>
-            )}
+            <button className="btn-summarize" onClick={() => act("summarize")}>
+              <Sparkles size={16} />{m.summary ? "重新總結" : "產生總結"}
+            </button>
           </div>
           <div className="menu-wrap">
             <button className="menu-btn" onClick={() => { setMenu(!menu); setConfirmDelete(false); }} aria-label="會議選單">
@@ -682,11 +715,9 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
                 <button onClick={() => { act("pause", { paused: !m.paused }); setMenu(false); }}>
                   {m.paused ? <Play size={17} /> : <Pause size={17} />}{m.paused ? "繼續會議" : "暫停會議"}
                 </button>
-                {m.status !== "done" && (
-                  <button className="accent" onClick={() => { act("summarize"); setMenu(false); }}>
-                    <Sparkles size={17} />產生總結
-                  </button>
-                )}
+                <button className="accent" onClick={() => { act("summarize"); setMenu(false); }}>
+                  <Sparkles size={17} />{m.summary ? "重新總結" : "產生總結"}
+                </button>
                 <button onClick={() => { setShowTopic(true); setMenu(false); }}>
                   <MessagesSquare size={17} />議題設定
                 </button>
@@ -765,7 +796,10 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
             </div>
           </div>
 
-          <div className="messages" ref={scrollRef} onClick={() => menu && setMenu(false)}>
+          <div className="messages" ref={scrollRef} onScroll={onMessagesScroll}
+            onWheel={(e) => { if (e.deltaY < 0) { suppressScrollRef.current = 0; stickBottomRef.current = false; } }}
+            onTouchStart={() => { suppressScrollRef.current = 0; }}
+            onClick={() => menu && setMenu(false)}>
             <div className="messages-inner">
               {m.messages.map(renderMessage)}
               {m.summary && <SummaryCard summary={m.summary} />}
@@ -797,11 +831,15 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
                 </div>
               )}
 
-              {m.status === "awaiting_summary" && !m.summary && (
+              {m.status === "awaiting_summary" && (
                 <div className="await-summary">
                   <div className="await-title">員工都發言完畢了</div>
-                  <div className="await-desc">查證報告也完成了，讓熊熊整理成總結卡吧。</div>
-                  <button onClick={() => act("summarize")}>產生總結</button>
+                  <div className="await-desc">
+                    {m.summary
+                      ? "有新的發言，你可以讓熊熊重新整理總結卡。"
+                      : "查證報告也完成了，按下按鈕讓熊熊整理成總結卡。"}
+                  </div>
+                  <button onClick={() => act("summarize")}>{m.summary ? "重新總結" : "產生總結"}</button>
                 </div>
               )}
 
@@ -830,6 +868,12 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
               )}
             </div>
           </div>
+
+          {showJumpBottom && (
+            <button className="jump-bottom" onClick={() => scrollToBottom("smooth")}>
+              <ArrowDown size={14} />有新訊息，回到底部
+            </button>
+          )}
 
           <div className="input-area">
             <div className="input-inner">

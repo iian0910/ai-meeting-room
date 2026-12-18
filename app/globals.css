@@ -269,7 +269,14 @@ img { display: block; }
     padding: 16px; overflow-y: auto;
   }
 }
-.chat-col { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; }
+.chat-col { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; position: relative; }
+.jump-bottom {
+  position: absolute; right: 16px; bottom: 132px; z-index: 5;
+  display: inline-flex; align-items: center; gap: 6px;
+  border-radius: 999px; background: var(--accent); color: var(--on-accent);
+  padding: 8px 14px; font-size: 13px; font-weight: 800; box-shadow: var(--shadow-md, 0 4px 12px rgba(0,0,0,.15));
+}
+@media (max-width: 639px) { .jump-bottom { bottom: 88px; } }
 
 /* 右側員工分工 */
 .side-title { font-size: 14px; font-weight: 800; }

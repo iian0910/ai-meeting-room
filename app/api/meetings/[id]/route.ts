@@ -86,10 +86,15 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
       return NextResponse.json(view(m));
     }
     case "summarize": {
-      if (m.status === "done") return NextResponse.json(view(m));
-      m.queue = m.queue.filter((s) => s.state === "done" || s.state === "waiting");
-      if (!m.queue.some((s) => s.type === "summary" && s.state !== "done"))
-        m.queue.push({ id: uid(), type: "summary", speaker: "host", state: "pending", attempts: 0 });
+      // 總結只能由使用者觸發（待總結時產生、中途直接總結、已總結後重新總結都走這裡）
+      const summaryRunning = m.queue.some((s) => s.type === "summary" && s.state === "waiting");
+      // 跳過尚未發言的員工步驟，但保留排隊中的插話（先回答再總結）
+      m.queue = m.queue.filter(
+        (s) => s.state === "done" || s.state === "waiting" || (s.type === "interjection" && s.state === "pending"),
+      );
+      if (!summaryRunning)
+        m.queue.push({ id: uid(), type: "summary", speaker: "host", state: "pending", attempts: 0, userTriggered: true });
+      m.messages = m.messages.filter((msg) => msg.kind !== "summary");
       m.paused = false;
       m.status = "running";
       m.updatedAt = Date.now();
@@ -102,6 +107,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
       target.state = "pending";
       target.requestId = undefined;
       target.error = undefined;
+      if (target.type === "summary") target.userTriggered = true; // 使用者按重新呼叫，視為主動觸發
       m.paused = false;
       m.updatedAt = Date.now();
       await db.put(m);

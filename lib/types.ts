@@ -14,6 +14,8 @@ export interface Step {
   waitingSince?: number;
   attempts: number;
   autoRetried?: boolean;
+  /** summary 步驟專用：只有使用者按下「產生總結」建立的步驟才可執行，避免自動總結 */
+  userTriggered?: boolean;
   error?: string;
 }
 

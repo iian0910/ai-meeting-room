@@ -16,7 +16,7 @@ const q: Step[] = [{ id: uid(), type: "host_open", speaker: "host", state: "pend
 for (let r = 1; r <= ROUNDS[mode]; r++)
 for (const s of EMPLOYEES) q.push({ id: uid(), type: "speech", speaker: s, round: r, state: "pending", attempts: 0});
 q.push({ id: uid(), type: "factcheck", speaker: "chatgpt", state: "pending", attempts: 0});
-q.push({ id: uid(), type: "summary", speaker: "host", state: "pending", attempts: 0});
+// 總結不排入佇列：發言與查證完成後停在 awaiting_summary，等使用者按下「產生總結」才建立 summary 步驟
 return q;
 }
 
@@ -153,7 +153,18 @@ const WAIT_AUTO_MS = 180_000;
 export async function advanceMeeting(id: string): Promise<Meeting | null> {
 const db = store();
 let m = await db.get(id);
-if (!m || m.paused || m.status === "done") return m;
+if (!m || m.status === "done") return m;
+
+// 舊版會議佇列裡可能留有自動排入的 summary 步驟：不是使用者觸發的一律移除，絕不自動總結
+const legacySummary = m.queue.some((s) => s.type === "summary" && !s.userTriggered && s.state !== "waiting" && s.state !== "done");
+if (legacySummary) {
+m.queue = m.queue.filter((s) => !(s.type === "summary" && !s.userTriggered && s.state !== "waiting" && s.state !== "done"));
+if (m.status === "running" && !m.queue.some((s) => s.state === "pending" || s.state === "waiting" || s.state === "failed"))
+m.status = "awaiting_summary";
+m.updatedAt = Date.now();
+await db.put(m);
+}
+if (m.paused) return m;
 
 const waiting = m.queue.find((s) => s.state === "waiting");
 if (waiting) {
@@ -200,7 +211,11 @@ stance: result.stance,
 sources: result.sources,
 createdAt: Date.now(),
 });
-if (result.summary) { fresh.summary = result.summary; fresh.status = "done";}
+if (result.summary) {
+fresh.summary = result.summary;
+// 總結期間若有排隊中的插話，先回答完再回到待總結，不直接結束會議
+fresh.status = fresh.queue.some((s) => s.state === "pending" || s.state === "waiting" || s.state === "failed") ? "running" : "done";
+}
 else if (!fresh.queue.some((s) => s.state === "pending" || s.state === "waiting" || s.state === "failed")) fresh.status = "awaiting_summary";
 fresh.updatedAt = Date.now();
 await db.put(fresh);
