@@ -204,5 +204,10 @@ export function roleOf(speaker: Speaker, purpose: Purpose): string {
 
 export const EMPLOYEES: Speaker[] = ["chatgpt", "gemini", "claude", "substitute"];
 export const ROUNDS: Record<Mode, number> = { quick: 1, standard: 2, deep: 3 };
-export const TOKEN_CAPS: Record<Mode, number> = { quick: 2048, standard: 3072, deep: 4096 };
-export const FACTCHECK_CAPS: Record<Mode, number> = { quick: 3072, standard: 4096, deep: 6144 };
+/**
+ * 輸出 token 上限（成本防線的一部分；prompt 字數指引才是第一道防線）。
+ * 附件會議會再加成（見 meeting.ts），截斷自動重試再提高一次、最高 16384。
+ */
+export const TOKEN_CAPS: Record<Mode, number> = { quick: 4096, standard: 6144, deep: 8192 };
+export const FACTCHECK_CAPS: Record<Mode, number> = { quick: 6144, standard: 8192, deep: 12288 };
+export const SUMMARY_CAPS: Record<Mode, number> = { quick: 6144, standard: 8192, deep: 12288 };
