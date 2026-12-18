@@ -496,7 +496,25 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
   const [err, setErr] = useState("");
   const [attachments, setAttachments] = useState<AttachmentState[]>([]);
   const [uploading, setUploading] = useState(false);
+  const [attachNotice, setAttachNotice] = useState("");
   const fileInputRef = useRef<HTMLInputElement>(null);
+  // 選檔/解析期間停住推進，避免下一位員工在附件加入前先發言（沒讀到文件）
+  const pickingRef = useRef(false);
+  const pickingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const uploadingRef = useRef(false);
+  const stopPicking = () => {
+    pickingRef.current = false;
+    if (pickingTimerRef.current) { clearTimeout(pickingTimerRef.current); pickingTimerRef.current = null; }
+  };
+  // 取消選檔時恢復推進（React 型別未含 input 的 cancel 事件，用原生監聽）
+  useEffect(() => {
+    const el = fileInputRef.current;
+    if (!el) return;
+    const onCancel = () => stopPicking();
+    el.addEventListener("cancel", onCancel);
+    return () => el.removeEventListener("cancel", onCancel);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const attachmentsRef = useRef<AttachmentState[]>([]);
   attachmentsRef.current = attachments;
   const advancing = useRef(false);
@@ -550,7 +568,8 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
       const hasPending = cm.queue.some((s) => s.state === "pending");
       const hasFailed = cm.queue.some((s) => s.state === "failed");
       try {
-        if (!cm.paused && cm.status !== "done" && hasPending && !cur.waitingSpeaker && !hasFailed) {
+        if (!cm.paused && cm.status !== "done" && hasPending && !cur.waitingSpeaker && !hasFailed
+          && !pickingRef.current && !uploadingRef.current) {
           advancing.current = true;
           try { await act("advance"); } finally { advancing.current = false; }
         } else {
@@ -597,6 +616,8 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
     const usedChars = attachments.reduce((n, a) => n + a.text.length, 0);
     if (usedChars >= PDF_MAX_TEXT_CHARS) { setErr("附件文字已達上限，請先移除一份附件再上傳"); return; }
     setUploading(true);
+    uploadingRef.current = true;
+    setAttachNotice("");
     try {
       // 原始檔案只在瀏覽器解析，不上傳伺服器；解析套件懶載入，點上傳才下載
       const { parsePdfFile } = await import("./pdf-parse");
@@ -615,8 +636,14 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
         id: crypto.randomUUID(), fileName: file.name, pageCount: parsed.pageCount,
         text: parsed.text, truncated: parsed.truncated,
       }]);
+      // 已有員工發言（或已待總結/結束）才加入附件時講清楚：不回溯，後續才讀
+      const cm = viewRef.current.meeting;
+      const someoneSpoke = cm.messages.some((x) => x.kind === "employee" || x.kind === "factcheck");
+      if (someoneSpoke || cm.status !== "running") {
+        setAttachNotice("附件已加入：後續發言、追問與總結會讀取這份文件；已經發言完的員工沒有讀到，想聽他們的看法可用 @ 追問。");
+      }
       requestAnimationFrame(() => scrollToBottom("smooth"));
-    } catch (e) { setErr((e as Error).message); } finally { setUploading(false); }
+    } catch (e) { setErr((e as Error).message); } finally { setUploading(false); uploadingRef.current = false; }
   }
 
   async function exportText(copy: boolean) {
@@ -978,18 +1005,25 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
                   <span className="attachment-privacy">
                     檔案只在你的瀏覽器解析，不上傳伺服器；解析文字僅供本場會議即時使用，不保存
                   </span>
+                  {attachNotice && <span className="attachment-privacy">{attachNotice}</span>}
                 </div>
               )}
               <div className="input-row">
                 <button className={`at-btn${showMentions ? " on" : ""}`}
                   onClick={() => setShowMentions(!showMentions)} aria-label="指定員工回答">@</button>
                 <button className="attach-btn" disabled={uploading || attachments.length >= PDF_MAX_FILES}
-                  onClick={() => fileInputRef.current?.click()}
+                  onClick={() => {
+                    pickingRef.current = true;
+                    // 保險：瀏覽器若沒送 cancel 事件，5 分鐘後自動恢復推進，不讓會議卡死
+                    if (pickingTimerRef.current) clearTimeout(pickingTimerRef.current);
+                    pickingTimerRef.current = setTimeout(() => { pickingRef.current = false; }, 5 * 60_000);
+                    fileInputRef.current?.click();
+                  }}
                   aria-label="上傳 PDF 附件" title="上傳 PDF（最多 10MB、50 頁；檔案只在你的瀏覽器解析，不上傳伺服器）">
                   {uploading ? <Loader2 size={18} className="spin" /> : <Paperclip size={18} />}
                 </button>
                 <input ref={fileInputRef} type="file" accept="application/pdf,.pdf" hidden
-                  onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) uploadPdf(f); }} />
+                  onChange={(e) => { stopPicking(); const f = e.target.files?.[0]; e.target.value = ""; if (f) uploadPdf(f); }} />
                 <textarea rows={2} value={draft} maxLength={500}
                   placeholder={m.status === "done" ? "繼續追問…" : "隨時插話追問…"}
                   onChange={(e) => setDraft(e.target.value)}
