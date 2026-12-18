@@ -29,6 +29,8 @@ export interface Message {
   sources?: { title: string; url: string }[];
   /** PDF 附件訊息只存中繼資料，絕不存文件原文 */
   attachment?: { fileName: string; pageCount: number; charCount: number; truncated: boolean };
+  /** 總結卡內容綁在總結訊息上，依訊息時間位置呈現，不釘在討論流底部 */
+  summary?: Summary;
   createdAt: number;
 }
 

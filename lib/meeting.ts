@@ -195,7 +195,11 @@ const WAIT_AUTO_MS = 180_000;
 export async function advanceMeeting(id: string, attachments: AttachmentText[] = []): Promise<Meeting | null> {
 const db = store();
 let m = await db.get(id);
-if (!m || m.status === "done") return m;
+if (!m) return m;
+// 已總結後插話會把狀態改回 running；若競態下狀態仍是 done 但佇列已有待處理步驟，
+// 不能直接返回，否則回答永遠不會產生、也不會回到待總結出現「重新總結」。
+if (m.status === "done" && !m.queue.some((s) => s.state === "pending" || s.state === "waiting" || s.state === "failed")) return m;
+if (m.status === "done") m.status = "running";
 
 // 舊版會議佇列裡可能留有自動排入的 factcheck/summary 步驟：不是使用者觸發的一律移除，
 // 絕不自動查證或總結（已在執行中的 waiting 步驟讓它跑完）
@@ -253,6 +257,7 @@ kind: step.type === "factcheck"? "factcheck": step.type === "summary"? "summary"
 content: result.content,
 stance: result.stance,
 sources: result.sources,
+summary: result.summary,
 createdAt: Date.now(),
 });
 if (result.summary) {

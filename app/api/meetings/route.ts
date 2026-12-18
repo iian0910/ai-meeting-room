@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { attachmentMessageContent, validateAttachmentMeta } from "@/lib/attachment";
 import { config } from "@/lib/config";
 import { bad, ipHash, setupError, visitorId } from "@/lib/http";
-import { buildQueue, todayTaipei, uid } from "@/lib/meeting";
+import { buildQueue, todayTaipei, uid, waitingInfo } from "@/lib/meeting";
 import { store } from "@/lib/store";
 import { PURPOSE_KEYS, purposeOf, type Meeting, type Mode, type Purpose } from "@/lib/types";
 
@@ -70,7 +70,12 @@ export async function POST(req: Request) {
     createdAt: Date.now(), updatedAt: Date.now(),
   };
   await db.put(meeting);
-  return NextResponse.json({ meeting: publicMeeting(meeting) }, { status: 201 });
+  // 直接回傳完整會議室 view，前端建立成功即可切換進會議室，
+  // 不必再打一次 GET（第二次請求失敗會造成已建立卻停在首頁）。
+  return NextResponse.json(
+    { meeting: publicMeeting(meeting), ...waitingInfo(meeting), mock: config.mock },
+    { status: 201 },
+  );
 }
 
 export function publicMeeting(m: Meeting) {

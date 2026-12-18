@@ -13,6 +13,32 @@ export const maxDuration = 300;
 async function own(id: string): Promise<Meeting | null> {
   const m = await store().get(id);
   if (!m || m.visitorId !== (await visitorId())) return null;
+  // 舊會議相容：總結只存在會議物件、沒有總結訊息時，補一則總結訊息固定其位置，
+  // 之後的新訊息就會接在總結卡後面（不再釘底）
+  const summaryInFlight = m.queue.some(
+    (s) => s.type === "summary" && (s.state === "pending" || s.state === "waiting"),
+  );
+  if (m.summary && !summaryInFlight && !m.messages.some((msg) => msg.kind === "summary")) {
+    m.messages.push({
+      id: uid(), speaker: "host", kind: "summary",
+      content: m.summary.conclusion, summary: m.summary, createdAt: m.updatedAt,
+    });
+    await store().put(m);
+  }
+  // 狀態正規化：總結卡之後已有新敘述/回答且佇列清空時，一律回到待總結，
+  // 前端才會出現「重新總結」提示塊（舊資料或競態下 status 可能停在 done）。
+  const queueActive = m.queue.some((s) => s.state === "pending" || s.state === "waiting" || s.state === "failed");
+  const lastSummaryIdx = m.messages.map((msg) => msg.kind).lastIndexOf("summary");
+  const hasPostSummaryMessages = lastSummaryIdx >= 0 && m.messages.length > lastSummaryIdx + 1;
+  if (m.summary && hasPostSummaryMessages && !queueActive && m.status !== "awaiting_summary") {
+    m.status = "awaiting_summary";
+    m.updatedAt = Date.now();
+    await store().put(m);
+  } else if (m.status === "done" && queueActive) {
+    m.status = "running";
+    m.updatedAt = Date.now();
+    await store().put(m);
+  }
   return m;
 }
 
@@ -157,22 +183,30 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
       const purpose = purposeOf(m);
       const info = PURPOSES[purpose];
       const lines = [`# 熊熊 AI 會議室：${m.topic}`, "", `會議目的：${info.label}`, ""];
+      // 匯出嚴格依訊息時間順序：總結段落在總結訊息的位置，之後的追問接在其後
+      const pushSummary = (s: NonNullable<Meeting["summary"]>) => {
+        const L = info.summaryLabels;
+        lines.push("## 總結", `${L.conclusion}：${s.conclusion}`, `${L.consensus}：${s.consensus.join("；")}`,
+          `${L.disagreements}：${s.disagreements.join("；")}`, `${L.recommendation}：${s.recommendation}`,
+          `${L.risks}：${s.risks.join("；")}`, `${L.nextActions}：${s.nextActions.join("；")}`, "");
+        if (info.showStances && s.stances.length > 0) {
+          lines.push("員工最終立場：");
+          for (const st of s.stances) lines.push(`- ${SPEAKERS[st.speaker].name}：${st.stance}（${st.note}）`);
+          lines.push("");
+        }
+      };
+      let summaryExported = false;
       for (const msg of m.messages) {
+        if (msg.kind === "summary") {
+          const s = msg.summary ?? m.summary;
+          if (s) { pushSummary(s); summaryExported = true; }
+          continue;
+        }
         lines.push(`## ${SPEAKERS[msg.speaker].name}${msg.stance ? `（${msg.stance}）` : ""}`, msg.content, "");
         for (const s of msg.sources ?? []) lines.push(`- 來源：${s.title} ${s.url}`);
         if (msg.sources?.length) lines.push("");
       }
-      if (m.summary) {
-        const s = m.summary;
-        const L = info.summaryLabels;
-        lines.push("## 總結", `${L.conclusion}：${s.conclusion}`, `${L.consensus}：${s.consensus.join("；")}`,
-          `${L.disagreements}：${s.disagreements.join("；")}`, `${L.recommendation}：${s.recommendation}`,
-          `${L.risks}：${s.risks.join("；")}`, `${L.nextActions}：${s.nextActions.join("；")}`);
-        if (info.showStances && s.stances.length > 0) {
-          lines.push("", "員工最終立場：");
-          for (const st of s.stances) lines.push(`- ${SPEAKERS[st.speaker].name}：${st.stance}（${st.note}）`);
-        }
-      }
+      if (m.summary && !summaryExported) pushSummary(m.summary);
       return NextResponse.json({ text: lines.join("\n") });
     }
     default:

@@ -217,6 +217,14 @@ export default function Page() {
     try { setHistory((await api("/api/meetings")).meetings); } catch (e) { setError(String((e as Error).message)); }
   }, []);
 
+  // 輪詢/操作回應可能競態：忽略比目前畫面更舊的同一場會議 view，
+  // 避免已插話/已建立的狀態被舊回應覆蓋（例如待總結按鈕消失）。
+  const updateView = useCallback((v: View) => {
+    setView((prev) =>
+      !prev || prev.meeting.id !== v.meeting.id || v.meeting.updatedAt >= prev.meeting.updatedAt ? v : prev,
+    );
+  }, []);
+
   const openMeeting = useCallback(async (id: string) => {
     const v = await api(`/api/meetings/${id}`);
     localStorage.setItem("xiong_open_meeting", id);
@@ -259,7 +267,7 @@ export default function Page() {
       {view
         ? <Room
             key={view.meeting.id}
-            view={view} setView={setView} onClose={closeMeeting} history={history} reloadHistory={loadHistory}
+            view={view} setView={updateView} onClose={closeMeeting} history={history} reloadHistory={loadHistory}
             onOpen={openMeeting} initialAttachments={initialAttachments}
             onContinue={(c) => { setContinueFrom(c); closeMeeting(); }}
           />
@@ -267,8 +275,10 @@ export default function Page() {
             history={history} error={error} onOpen={openMeeting} reload={loadHistory}
             continueFrom={continueFrom} setContinueFrom={setContinueFrom}
             onCreated={(v, atts) => {
+              // 建立成功立即進入會議室（延續舊會議建立的新會議也一樣）
               localStorage.setItem("xiong_open_meeting", v.meeting.id);
               setContinueFrom(null); setInitialAttachments(atts); setView(v);
+              loadHistory();
             }}
           />}
     </>
@@ -368,7 +378,7 @@ function Home({ history, error, onOpen, onCreated, reload, continueFrom, setCont
   async function create() {
     setBusy(true); setErr("");
     try {
-      const { meeting } = await api("/api/meetings", {
+      const created = await api("/api/meetings", {
         method: "POST",
         body: JSON.stringify({
           topic, mode, purpose, ...detail, continueFromId: continueFrom?.id,
@@ -379,7 +389,15 @@ function Home({ history, error, onOpen, onCreated, reload, continueFrom, setCont
           })),
         }),
       });
-      onCreated(await api(`/api/meetings/${meeting.id}`), staged);
+      // POST 已回傳完整 view：直接進會議室，不再二次 GET；
+      // 舊版回應只有 meeting 時也組出 view 保底，避免已建立卻停在首頁。
+      const createdView: View = created.meeting
+        ? {
+            waitingSpeaker: null, waitingMs: 0, canRetry: false,
+            failedSpeaker: null, error: null, mock: false, ...created,
+          }
+        : created;
+      onCreated(createdView, staged);
     } catch (e) { setErr((e as Error).message); } finally { setBusy(false); }
   }
 
@@ -768,6 +786,13 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
   const nextStep = m.queue.find((s) => s.state === "pending");
   const pendingInterjections = m.queue.filter((s) => s.type === "interjection" && s.state === "pending").length;
   const summarizing = waitingStep?.type === "summary";
+  // 已有總結卡且卡後有新敘述/回答、佇列已清空時，即使 status 因舊資料或競態停在 done，
+  // 也要顯示待總結提示塊讓使用者點「重新總結」（header/手機選單按鈕本來就常駐）。
+  const queueActive = m.queue.some((s) => s.state === "pending" || s.state === "waiting" || s.state === "failed");
+  const lastSummaryIdx = m.messages.map((x) => x.kind).lastIndexOf("summary");
+  const hasPostSummaryMessages = lastSummaryIdx >= 0 && m.messages.length > lastSummaryIdx + 1;
+  const showSummaryPrompt =
+    m.status === "awaiting_summary" || (!!m.summary && hasPostSummaryMessages && !queueActive);
 
   const stateOf = (s: Speaker): { text: string; active: boolean } => {
     if (waitingStep?.speaker === s) {
@@ -782,7 +807,7 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
     return { text: "等待中", active: false };
   };
 
-  const progress = m.paused ? "已暫停" : STATUS_LABEL[m.status];
+  const progress = m.paused ? "已暫停" : showSummaryPrompt && m.status === "done" ? "待總結" : STATUS_LABEL[m.status];
   const subtitle = `${PURPOSES[purpose].label} · ${MODE_LABEL[m.mode]}模式 · ${progress} · ChatGPT、Gemini、Claude 已串接`;
 
   const topicDetail = (
@@ -805,7 +830,11 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
   ));
 
   const renderMessage = (msg: Message) => {
-    if (msg.kind === "summary") return null;
+    // 總結卡依訊息時間位置呈現，之後的插話與回答接在卡片後面，不釘底
+    if (msg.kind === "summary") {
+      const s = msg.summary ?? m.summary;
+      return s ? <SummaryCard key={msg.id} summary={s} purpose={purpose} /> : null;
+    }
     if (msg.kind === "attachment") {
       const a = msg.attachment;
       return (
@@ -1005,7 +1034,10 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
             onClick={() => menu && setMenu(false)}>
             <div className="messages-inner">
               {m.messages.map(renderMessage)}
-              {m.summary && <SummaryCard summary={m.summary} purpose={purpose} />}
+              {/* 舊會議相容：只有總結物件、沒有總結訊息時才在末端補顯示（伺服器會補上訊息位置） */}
+              {m.summary && !m.messages.some((x) => x.kind === "summary") && (
+                <SummaryCard summary={m.summary} purpose={purpose} />
+              )}
 
               {summarizing ? (
                 <div className="typing">
@@ -1049,9 +1081,9 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
                 </div>
               )}
 
-              {m.status === "awaiting_summary" && (
+              {showSummaryPrompt && (
                 <div className="await-summary">
-                  <div className="await-title">員工都發言完畢了</div>
+                  <div className="await-title">{m.summary ? "有新的發言" : "員工都發言完畢了"}</div>
                   <div className="await-desc">
                     {m.summary
                       ? "有新的發言，你可以讓熊熊重新整理總結卡。"
