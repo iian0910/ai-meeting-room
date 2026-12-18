@@ -626,6 +626,9 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
   const [showTopic, setShowTopic] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [showExport, setShowExport] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [exportErr, setExportErr] = useState("");
   const [reconnect, setReconnect] = useState(false);
   const [err, setErr] = useState("");
   // 已送出、生效中的附件（員工發言即時帶上）；首頁建立時附上的直接生效
@@ -762,19 +765,34 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
     } catch (e) { setErr((e as Error).message); } finally { setUploading(false); }
   }
 
-  async function exportText(copy: boolean) {
+  /** 複製紀錄維持文字版 */
+  async function copyRecord() {
     const { text } = await act("export");
-    if (copy) {
-      await navigator.clipboard.writeText(text);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    } else {
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(new Blob([text], { type: "text/markdown" }));
-      a.download = `會議紀錄-${m.topic}.md`;
-      a.click();
-    }
+    await navigator.clipboard.writeText(text);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
     setMenu(false);
+  }
+
+  /** 匯出紀錄：整理過的 PDF（完整版/精簡版），瀏覽器端產生直接下載 */
+  async function exportPdf(kind: "full" | "brief") {
+    if (kind === "brief" && !m.summary) {
+      setExportErr("尚未產生總結，請先產生總結再匯出精簡版；或改匯出完整版。");
+      return;
+    }
+    setExporting(true);
+    setExportErr("");
+    try {
+      const { downloadMeetingPdf } = await import("./export-pdf");
+      await downloadMeetingPdf(m, kind);
+      setShowExport(false);
+    } catch (e) {
+      // 保留原始錯誤供除錯（不含會議內容），畫面顯示友善訊息
+      console.error("[export-pdf] PDF 產生失敗", e);
+      setExportErr((e as Error).message || "PDF 產生失敗，請再試一次；也可以改用「複製紀錄」貼上文字版。");
+    } finally {
+      setExporting(false);
+    }
   }
 
   async function deleteMeeting() {
@@ -953,8 +971,8 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
                 <button onClick={() => { setShowTopic(true); setMenu(false); }}>
                   <MessagesSquare size={17} />議題設定
                 </button>
-                <button onClick={() => exportText(false)}><Download size={17} />匯出紀錄</button>
-                <button onClick={() => exportText(true)}><ListChecks size={17} />{copied ? "已複製" : "複製紀錄"}</button>
+                <button onClick={() => { setShowExport(true); setExportErr(""); setMenu(false); }}><Download size={17} />匯出紀錄</button>
+                <button onClick={copyRecord}><ListChecks size={17} />{copied ? "已複製" : "複製紀錄"}</button>
                 <button className="accent" onClick={() => onContinue({ id: m.id, topic: m.topic, purpose })}>
                   <MessageCircleReply size={17} />延續討論
                 </button>
@@ -1002,10 +1020,10 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
                 <button className="action-btn" onClick={() => setShowTopic(!showTopic)}>
                   <MessagesSquare size={13} />議題設定
                 </button>
-                <button className="action-btn" onClick={() => exportText(false)}>
+                <button className="action-btn" onClick={() => { setShowExport(true); setExportErr(""); setMenu(false); }}>
                   <Download size={13} />匯出紀錄
                 </button>
-                <button className="action-btn" onClick={() => exportText(true)}>
+                <button className="action-btn" onClick={copyRecord}>
                   <ListChecks size={13} />{copied ? "已複製" : "複製紀錄"}
                 </button>
                 <button className="action-btn accent" onClick={() => onContinue({ id: m.id, topic: m.topic, purpose })}>
@@ -1216,6 +1234,31 @@ function Room({ view, setView, onClose, history, reloadHistory, onOpen, onContin
           <button className="side-new" onClick={onClose}><Plus size={15} />開一場新會議</button>
         </aside>
       </div>
+
+      {showExport && (
+        <div className="export-overlay" onClick={() => !exporting && setShowExport(false)}>
+          <div className="export-sheet" onClick={(e) => e.stopPropagation()}>
+            <div className="sheet-head">
+              <span className="sheet-title">匯出會議紀錄 PDF</span>
+              <button className="sheet-close" onClick={() => setShowExport(false)} aria-label="關閉" disabled={exporting}>
+                <X size={18} />
+              </button>
+            </div>
+            <button className="export-option" disabled={exporting} onClick={() => exportPdf("full")}>
+              <span className="export-option-title">完整版 PDF</span>
+              <span className="export-option-desc">會議資訊、總結卡、查證報告與全部發言紀錄</span>
+            </button>
+            <button className="export-option" disabled={exporting} onClick={() => exportPdf("brief")}>
+              <span className="export-option-title">精簡版 PDF</span>
+              <span className="export-option-desc">會議資訊、總結卡與待辦事項，適合直接傳給別人看結論</span>
+            </button>
+            {exporting && (
+              <div className="export-status"><Loader2 size={15} className="spin" />正在產生 PDF…</div>
+            )}
+            {exportErr && <div className="input-error" style={{ paddingTop: 10 }}>{exportErr}</div>}
+          </div>
+        </div>
+      )}
 
       {showTopic && (
         <div className="sheet-overlay" onClick={() => setShowTopic(false)}>

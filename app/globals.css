@@ -615,3 +615,30 @@ img { display: block; }
   background: var(--surface-alt); color: var(--accent-strong);
 }
 .attach-btn:disabled { opacity: 0.5; }
+
+/* ---------- 匯出 PDF 選擇 ---------- */
+.export-overlay {
+  position: fixed; inset: 0; background: rgba(0, 0, 0, 0.4); z-index: 60;
+  display: flex; align-items: center; justify-content: center; padding: 16px;
+}
+.export-sheet {
+  width: 100%; max-width: 420px; border-radius: 24px; background: var(--surface);
+  padding: 18px 20px calc(20px + env(safe-area-inset-bottom)); box-shadow: var(--shadow-xl);
+}
+.export-option {
+  display: block; width: 100%; text-align: left; border-radius: 16px;
+  border: 2px solid var(--border); background: var(--surface);
+  padding: 14px 16px; margin-top: 10px;
+}
+.export-option:hover:not(:disabled) { border-color: var(--accent); background: var(--surface-alt); }
+.export-option:disabled { opacity: 0.6; }
+.export-option-title { display: block; font-size: 16px; font-weight: 800; color: var(--text); }
+.export-option-desc { display: block; margin-top: 3px; font-size: 13px; color: var(--dim); line-height: 1.5; }
+.export-status {
+  display: flex; align-items: center; gap: 8px; margin-top: 12px;
+  font-size: 14px; font-weight: 700; color: var(--accent-strong);
+}
+@media (max-width: 639px) {
+  .export-overlay { align-items: flex-end; padding: 0; }
+  .export-sheet { max-width: none; border-radius: 24px 24px 0 0; }
+}
