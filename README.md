@@ -1,0 +1,114 @@
+# 🧸 熊熊 AI 會議室（Vercel 獨立版）
+
+熊熊主持，ChatGPT、Gemini、Claude 與熊熊代班（原 Perplexity 座位）依序針對議題發言、
+互相補充與挑戰，ChatGPT 最後上網查證，熊熊整理出結構化總結卡（結論／共識／分歧／
+建議方案／風險／下一步／員工最終立場）。公開版、不用登入，任何人打開連結就能開會；
+每位訪客只看得到自己開的會議。
+
+## 架構
+
+- **Next.js（App Router）**：介面 + API routes，部署在 Vercel
+- **Neon Postgres**（Vercel Marketplace 整合，免費方案）：存會議紀錄與發言佇列，
+  資料表第一次使用時自動建立，不需要手動 migration
+- **三家 AI**：伺服器端呼叫 OpenAI（方案發想＋網路搜尋查證）、Gemini（整理比較）、
+  Anthropic（Claude 邏輯檢視；熊熊主持與熊熊代班也由 Anthropic API 扮演）
+- **防濫用**：每 IP 每天會議上限、全站每日上限、每場插話上限、字數上限；
+  IP 只存雜湊值。所有上限都可用環境變數調整（見 `.env.example`）
+
+## 本機執行（模擬模式，不花 API 費用）
+
+```bash
+npm install
+MOCK_AI=1 npm run dev
+# 打開 http://localhost:3000
+```
+
+模擬模式的發言都是假的，畫面上方會有黃色橫幅標示，資料存在記憶體裡、重啟就消失，
+只用來驗證流程。正式部署絕對不要設 `MOCK_AI`。
+
+想在本機用真實 API：複製 `.env.example` 成 `.env.local`，填入 `DATABASE_URL` 與三家金鑰後 `npm run dev`。
+
+## 部署到 Vercel（一步一步）
+
+### 1. 把程式推上 GitHub
+
+1. 到 [github.com](https://github.com) 註冊／登入，右上角 **＋ → New repository**
+2. Repository name 填 `xiong-ai-meeting`，選 **Private** 或 Public 都可以，**不要**勾選
+   「Add a README file」，按 **Create repository**
+3. 在本機專案資料夾執行（把網址換成你的 repo）：
+
+```bash
+git init
+git add .
+git commit -m "熊熊 AI 會議室第一版"
+git branch -M main
+git remote add origin https://github.com/你的帳號/xiong-ai-meeting.git
+git push -u origin main
+```
+
+> `.gitignore` 已排除 `.env*`，金鑰不會被推上去。推之前可以 `git status` 確認沒有 `.env.local`。
+
+### 2. 在 Vercel 匯入專案
+
+1. 到 [vercel.com](https://vercel.com)，用 GitHub 帳號登入（Hobby 免費方案即可）
+2. **Add New… → Project**，找到 `xiong-ai-meeting`，按 **Import**
+3. Framework 會自動偵測為 Next.js，設定都不用改，**先不要按 Deploy**，先做下一步
+
+### 3. 安裝 Neon 資料庫（免費）
+
+1. 專案建立後（或在匯入畫面先 Deploy 再回來也可以），進專案的 **Storage** 分頁
+2. **Create Database / Marketplace** 裡選 **Neon**，方案選 **Free**
+3. 連接到這個專案，Vercel 會自動把 `DATABASE_URL` 填進環境變數
+
+### 4. 填入 API 金鑰（環境變數）
+
+進專案 **Settings → Environment Variables**，逐一新增（Environment 選 Production）：
+
+| 名稱 | 值 |
+|---|---|
+| `OPENAI_API_KEY` | 你的 OpenAI API 金鑰 |
+| `GEMINI_API_KEY` | 你的 Gemini API 金鑰 |
+| `ANTHROPIC_API_KEY` | 你的 Anthropic API 金鑰 |
+| `IP_HASH_SALT` | 隨便一串隨機字（例如用密碼產生器產生） |
+
+可選：`PER_IP_DAILY_MEETINGS`、`SITE_DAILY_MEETINGS` 等防濫用上限，見 `.env.example`。
+金鑰只存在 Vercel 伺服器端，訪客看不到；不要把金鑰貼到任何聊天或程式碼裡。
+
+### 5. 部署並驗證
+
+1. 回到 **Deployments**，按 **Deploy**（或 **Redeploy**），等狀態變成 Ready
+2. 打開產生的 `https://你的專案.vercel.app` 網址
+3. **用無痕視窗**以訪客身分開一場快速會議，確認四位員工依序發言、查證報告有來源連結、
+   最後出現總結卡；手機也打開看看版面
+4. 在三家 API 後台確認用量有正常增加、每月上限都已設定
+
+### 6. 之後更新程式
+
+改完程式 `git push` 到 GitHub，Vercel 會自動重新部署，不用再手動操作。
+
+### 自訂網域（可選）
+
+專案 **Settings → Domains** 加入你自己的網域，照畫面指示到網域商設定 DNS 即可。
+Vercel 本身不收費，網域註冊費另計。
+
+## 費用說明
+
+- **Vercel Hobby**：免費（個人、非商業用途），含每月 100GB 流量，個人專案綽綽有餘
+- **Neon Free**：免費，每月 100 CU-hours 運算量、1GB 儲存；會議紀錄是文字，
+  1GB 可存上萬場。超過免費額度是暫停服務、不是自動扣款
+- **AI API 用量**：這是唯一真正的花費，開會的人越多花越多。請務必在
+  OpenAI／Gemini／Anthropic 後台都設定好每月支出上限，當作最後防線；
+  程式內的每日會議上限可以再調低來控制速度
+
+## 疑難排解
+
+- **畫面顯示「尚未設定完成」**：環境變數還沒填齊。填好後要到 Deployments 按
+  **Redeploy** 才會生效（改環境變數不會自動套用到已部署的版本）
+- **員工發言失敗／逾時**：畫面會顯示哪位員工失敗並提供「重新呼叫」；
+  若一直失敗，去該家 API 後台確認金鑰有效、額度沒用完、每月上限沒被觸發
+- **模型不存在（404）**：各家模型會更新換代，用 `OPENAI_MODEL`／`GEMINI_MODEL`／
+  `ANTHROPIC_MODEL` 環境變數改成目前可用的模型名稱後 Redeploy
+- **資料庫連不上**：確認 Storage 分頁的 Neon 已連接到專案、`DATABASE_URL` 存在；
+  資料表會自動建立，不需要手動建
+- **想暫停公開使用**：把 `SITE_DAILY_MEETINGS` 設成 `1`（或到 Vercel 專案
+  Settings 把 Production 部署移除），訪客會看到「今天額度用完」
