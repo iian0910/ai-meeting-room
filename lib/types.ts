@@ -73,6 +73,9 @@ export interface Meeting {
   messages: Message[];
   summary?: Summary;
   interjectionCount: number;
+  /** 查證/總結觸發次數（公開版限流用；舊會議沒有時視為 0） */
+  factcheckCount?: number;
+  summaryCount?: number;
   /** PDF 上傳次數（限流用；不含任何文件內容） */
   uploadCount?: number;
   createdAt: number;

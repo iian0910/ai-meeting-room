@@ -136,9 +136,18 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
         (s) => s.type === "factcheck" && (s.state === "pending" || s.state === "waiting"),
       );
       if (factcheckActive) {
-        // 舊會議自動排入的查證步驟：使用者按下執行後才視為主動觸發
-        for (const s of m.queue) if (s.type === "factcheck" && s.state === "pending") s.userTriggered = true;
+        // 舊會議自動排入的查證步驟：使用者按下執行後才視為主動觸發，同樣計入次數上限
+        const pending = m.queue.filter((s) => s.type === "factcheck" && s.state === "pending" && !s.userTriggered);
+        if (pending.length) {
+          if ((m.factcheckCount ?? 0) >= config.perMeetingFactchecks)
+            return bad(`這場會議的查證次數已達上限（${config.perMeetingFactchecks} 次）`, 429);
+          m.factcheckCount = (m.factcheckCount ?? 0) + 1;
+          for (const s of pending) s.userTriggered = true;
+        }
       } else {
+        if ((m.factcheckCount ?? 0) >= config.perMeetingFactchecks)
+          return bad(`這場會議的查證次數已達上限（${config.perMeetingFactchecks} 次）`, 429);
+        m.factcheckCount = (m.factcheckCount ?? 0) + 1;
         // 重新查證時移除舊報告，避免重複
         m.messages = m.messages.filter((msg) => msg.kind !== "factcheck");
         m.queue = m.queue.filter((s) => !(s.type === "factcheck" && s.state === "done"));
@@ -153,12 +162,16 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
     case "summarize": {
       // 總結只能由使用者觸發（待總結時產生、中途直接總結、已總結後重新總結都走這裡）
       const summaryRunning = m.queue.some((s) => s.type === "summary" && s.state === "waiting");
+      if (!summaryRunning && (m.summaryCount ?? 0) >= config.perMeetingSummaries)
+        return bad(`這場會議的總結次數已達上限（${config.perMeetingSummaries} 次）`, 429);
       // 跳過尚未發言的員工與未執行的查證步驟，但保留排隊中的插話（先回答再總結）
       m.queue = m.queue.filter(
         (s) => s.state === "done" || s.state === "waiting" || (s.type === "interjection" && s.state === "pending"),
       );
-      if (!summaryRunning)
+      if (!summaryRunning) {
+        m.summaryCount = (m.summaryCount ?? 0) + 1;
         m.queue.push({ id: uid(), type: "summary", speaker: "host", state: "pending", attempts: 0, userTriggered: true });
+      }
       m.messages = m.messages.filter((msg) => msg.kind !== "summary");
       m.paused = false;
       m.status = "running";

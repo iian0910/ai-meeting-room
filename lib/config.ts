@@ -16,6 +16,9 @@ export const config = {
   perIpDailyMeetings: num(process.env.PER_IP_DAILY_MEETINGS, 3),
   siteDailyMeetings: num(process.env.SITE_DAILY_MEETINGS, 30),
   perMeetingInterjections: num(process.env.PER_MEETING_INTERJECTIONS, 10),
+  // 公開版費用防線：查證/總結可重按，必須另設每場上限，否則繞過每日會議數限流
+  perMeetingFactchecks: num(process.env.PER_MEETING_FACTCHECKS, 3),
+  perMeetingSummaries: num(process.env.PER_MEETING_SUMMARIES, 5),
   maxTopicChars: num(process.env.MAX_TOPIC_CHARS, 200),
   maxDetailChars: num(process.env.MAX_DETAIL_CHARS, 1000),
   maxInterjectionChars: num(process.env.MAX_INTERJECTION_CHARS, 500),

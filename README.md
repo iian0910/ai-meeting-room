@@ -83,6 +83,8 @@ git push -u origin main
 | `IP_HASH_SALT` | 隨便一串隨機字（例如用密碼產生器產生） |
 
 可選：`PER_IP_DAILY_MEETINGS`、`SITE_DAILY_MEETINGS` 等防濫用上限，見 `.env.example`。
+其中 `PER_MEETING_FACTCHECKS`（預設 3）與 `PER_MEETING_SUMMARIES`（預設 5）限制同一場會議
+重按「執行查證」／「重新總結」的次數，避免訪客繞過每日會議數上限反覆呼叫 API 燒額度。
 金鑰只存在 Vercel 伺服器端，訪客看不到；不要把金鑰貼到任何聊天或程式碼裡。
 
 ### 5. 部署並驗證
